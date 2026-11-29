@@ -15,6 +15,8 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from src.agent import mapimg
+from src.agent.live_maps import map_grid_bounds
+from src.agent.mapinfo import MapInfo
 from sync_public_maps import WORK, image_entries
 
 DATA = ROOT / 'data'
@@ -68,6 +70,33 @@ def briefing_difficulties(raw, mission, slide):
         return [] if by_mode.get(difficulty, alternate) else [difficulty]
     standard = [mode for mode in DIFFICULTIES if not by_mode.get(mode, alternate)]
     return [''] if len(standard) == len(DIFFICULTIES) else standard
+
+
+def briefing_crop(slide, areas, lower, upper):
+    """Use the briefing's explicit battle-area boxes as its map viewport."""
+    records = slide.get('battleArea', [])
+    if isinstance(records, dict):
+        records = [records]
+    points = []
+    for record in records:
+        targets = record.get('target', [])
+        if isinstance(targets, str):
+            targets = [targets]
+        for target in targets:
+            area = areas.get(target, {})
+            matrix = area.get('tm', [])
+            if area.get('type') != 'Box' or len(matrix) != 4:
+                return None
+            for a, b in ((-.5, -.5), (.5, -.5), (.5, .5), (-.5, .5)):
+                points.append((matrix[3][0] + a * matrix[0][0] + b * matrix[2][0],
+                               matrix[3][2] + a * matrix[0][2] + b * matrix[2][2]))
+    if not points:
+        return None
+    left, right = min(p[0] for p in points), max(p[0] for p in points)
+    bottom, top = min(p[1] for p in points), max(p[1] for p in points)
+    info = MapInfo(valid=True, map_min=tuple(lower), map_max=tuple(upper),
+                   grid_zero=(left, top), grid_size=(right - left, top - bottom))
+    return map_grid_bounds(info)
 
 
 def build_layouts(entry):
@@ -174,9 +203,13 @@ def build_layouts(entry):
                     label = name + ' · ' + DIFFICULTIES.get(difficulty, '通用')
                     if bombs:
                         label += ' · 含候选轰炸区'
-                    layouts.append({'id': key + '/' + difficulty, 'name': label,
-                                    'source': mission['mission_path'], 'objects': objects,
-                                    'difficulty': difficulty})
+                    layout = {'id': key + '/' + difficulty, 'name': label,
+                              'source': mission['mission_path'], 'objects': objects,
+                              'difficulty': difficulty}
+                    crop = briefing_crop(slide, areas, lower, upper)
+                    if crop is not None:
+                        layout['crop_bounds'] = list(crop)
+                    layouts.append(layout)
     layouts.sort(key=lambda layout: (layout['difficulty'] != 'realistic',
                                     not layout['id'].split('/')[0].endswith('_dom'),
                                     layout['name'], layout['id']))

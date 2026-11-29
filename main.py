@@ -44,7 +44,7 @@ sys.path.insert(0, str(ROOT))
 from src.ui.main_window import MainWindow
 from src.ui.theme import app_qss
 from src.config import load_config
-from src.agent.bundled_maps import install_sun_city
+from src.agent.bundled_maps import install_sun_city, install_task_crops
 from src.updater import mark_started, read_version
 
 
@@ -61,6 +61,7 @@ def main() -> int:
     app.setStyleSheet(app_qss())          # 战术深色 HUD(用户 2026-10-07 定稿), 只动外壳
     resources = resource_root()
     install_sun_city(ROOT / cfg.data_dir, resources)
+    install_task_crops(ROOT / cfg.data_dir, resources)
     version = read_version(resources) if getattr(sys, "frozen", False) else None
     win = MainWindow(cfg, root=ROOT, update_resources=resources, update_version=version)
     app.aboutToQuit.connect(win.phone_mirror.stop)

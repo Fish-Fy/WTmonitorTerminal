@@ -1,6 +1,32 @@
 """English wording for the terminal. Use War Thunder terminology where it fits."""
 
 MESSAGES = {
+    '自动选择可用服务，仅发送非中文聊天正文。免费接口有额度或限流限制。': 'Automatically selects an available service and sends only non-Chinese chat text. Free services have usage limits.',
+    '正在翻译 · {0}': 'Translating · {0}',
+    '免费翻译已就绪 · {0}': 'Free translation ready · {0}',
+    '本地术语解释已就绪': 'Local glossary ready',
+    '翻译暂不可用，稍后自动恢复': 'Translation unavailable, will recover automatically',
+
+    '已开启，等待外语消息': 'Enabled, waiting for foreign-language messages',
+    '免费翻译服务': 'Free translation service',
+    'Google（网页）': 'Google (web)',
+    'Yandex（网页）': 'Yandex (web)',
+    'DeepL（网页）': 'DeepL (web)',
+    '免费 API，免 Key，有每日额度限制。': 'Free API, no key required. Daily quota applies.',
+    '网页免费入口，免 Key，可能限流或失效。': 'Free web endpoint, no key required. May be rate limited or become unavailable.',
+    '仅将非中文聊天正文发送至所选服务，译为简体中文。': 'Sends only non-Chinese chat text to the selected service for Simplified Chinese translation.',
+
+    '非中文聊天免费翻译': 'Free translation of non-Chinese chat',
+    '启用后将非中文聊天正文发送至 MyMemory，译为简体中文。免 Key，有每日额度限制。': 'Sends non-Chinese chat text to MyMemory for Simplified Chinese translation. No key required. Daily quota applies.',
+    '免费翻译待连接': 'Free translation awaiting messages',
+    '免费翻译已就绪': 'Free translation ready',
+    '消息过长，已跳过': 'Message too long, skipped',
+    '免费额度已用完，稍后再试': 'Free quota exhausted, try again later',
+    '免费翻译服务暂不可用': 'Free translation service temporarily unavailable',
+    '翻译服务返回空内容': 'Translation service returned empty text',
+    '免费翻译请求受限，稍后再试': 'Translation rate limited, try again later',
+    '网络连接失败，稍后重试': 'Connection failed, retrying later',
+
     "请选择同一地图上的方案": "Select a scheme on the same map",
     "部分标点将超出地图，请选择更靠内的位置": "Some markers would fall outside the map. Choose a position closer to the center.",
     "标注编辑": "Edit annotations",
@@ -50,6 +76,12 @@ MESSAGES = {
     "设置自己的游戏昵称，用于本局敌友识别": "Set your nickname to identify allies and enemies in this battle.",
     "我：{0}": "You: {0}",
     "游戏昵称已保存并生效": "Nickname saved",
+    "点赞与反馈": "Support and feedback",
+    "无法打开系统默认浏览器。": "Could not open the system default browser.",
+    "支持项目": "Support the project",
+    "愿意支持这个项目，或分享使用建议吗？": "Would you like to support the project or share feedback?",
+    "GitHub · 点 Star 或提 Issue": "GitHub · Star the project or open an issue",
+    "B 站 · 关注或私信 UP 主": "Bilibili · Follow or message the creator",
     "面板设置": "Panel settings",
     "侧边栏面板": "Sidebar panels",
     "显示的面板": "Visible panels",
@@ -88,6 +120,10 @@ MESSAGES = {
     "连线中": "Linking markers",
     "跟随玩家": "Follow player",
     "自动放大地图": "Auto-fit map",
+    "固定裁切": "Fixed crop",
+    "固定裁切 · 等待网格数据": "Fixed crop · Waiting for grid data",
+    "按游戏地图的实际范围和每格米数裁切，保留边缘的不完整网格。":
+        "Fit the game map extent with its actual grid spacing, including partial edge cells.",
     "靠近边缘时平移": "Pan near edges",
     "自动放大地图时，玩家靠近视口边缘便平移地图，保持当前放大比例。":
         "While auto-fit is active, pan the map near the viewport edges at the current zoom.",

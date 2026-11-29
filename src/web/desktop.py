@@ -178,8 +178,9 @@ class PhoneMirror(QObject):
             self._painted_objects = None
             view.on_reconnect()
             view.set_scene_name(target.scene)
-            view.load_image(target.image, new_scene=True)
-            view.show_whole_map()
+            view.load_image(target.image, new_scene=True, map_info=target.info)
+            view.user_adjusted_view()
+            view.fit_whole_map()
             view.restore_player_trail(target.player_trails.get("phone"))
             schemes = load_schemes(window.data_root, target.scene)
             task_ids = target.task.ids if target.task else set()
@@ -191,6 +192,8 @@ class PhoneMirror(QObject):
         if options_changed:
             self._painted_settings = settings
             view.settings = settings
+        view.set_fixed_crop(desktop.fixed_crop)
+        view.set_map_info(target.info)
         view.set_aircraft_active(window._veh_kind == "air")
         view.set_overlay_items(desktop.overlay_items())
         view.overlay.set_aircraft_tilt(desktop.overlay.aircraft_tilt)
@@ -216,7 +219,7 @@ class PhoneMirror(QObject):
                 if frame == []:
                     view.clear_objects()
                 else:
-                    view.set_map_objects(frame or [], record_tracks=record_tracks)
+                    view.set_map_objects(frame or [], record_tracks=record_tracks, ground_battle=maps.ground_battle)
             else:
                 view.clear_objects()
                 view.set_map_objects([], record_tracks=False)

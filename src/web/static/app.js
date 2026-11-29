@@ -154,6 +154,55 @@
     const element = document.createElement(tag); element.className = className; element.textContent = value;
     return element;
   }
+  const rosterCells = new Map(), scrollAnimations = new WeakMap();
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const scrollObserver = new ResizeObserver(entries => {
+    for (const {target} of entries) {
+      updateScrollingText(target.classList.contains("scroll-text") ? target.parentElement : target);
+    }
+  });
+  function updateScrollingText(cell) {
+    const content = cell.firstElementChild;
+    const distance = !reducedMotion.matches && cell.clientWidth > 0
+      ? Math.max(0, content.offsetWidth - cell.clientWidth) : 0;
+    const current = scrollAnimations.get(cell);
+    if (current?.distance === distance) return;
+    current?.animation.cancel();
+    scrollAnimations.delete(cell);
+    if (!distance) return;
+    const travel = distance / 52 * 1000, duration = travel + 2000;
+    const start = "translateX(0px)", end = `translateX(${-distance}px)`;
+    const animation = content.animate([
+      {transform: start, offset: 0},
+      {transform: start, offset: 1000 / duration},
+      {transform: end, offset: (1000 + travel) / duration},
+      {transform: end, offset: 1},
+    ], {duration, iterations: Infinity});
+    scrollAnimations.set(cell, {distance, animation});
+  }
+  reducedMotion.addEventListener("change", () => {
+    for (const {name, vehicle} of rosterCells.values()) {
+      updateScrollingText(name);
+      updateScrollingText(vehicle);
+    }
+  });
+  function releaseTextCell(cell) {
+    if (!cell) return;
+    scrollObserver.unobserve(cell);
+    scrollObserver.unobserve(cell.firstElementChild);
+    scrollAnimations.get(cell)?.animation.cancel();
+    scrollAnimations.delete(cell);
+  }
+  function scrollingCell(tag, className, value, previous) {
+    if (previous?.textContent === value) return previous;
+    releaseTextCell(previous);
+    const cell = text(tag, className, "");
+    cell.append(text("span", "scroll-text", value));
+    cell.title = value;
+    scrollObserver.observe(cell);
+    scrollObserver.observe(cell.firstElementChild);
+    return cell;
+  }
   function playerItem(row, highlight) {
     const item = document.createElement("details");
     item.className = `player ${row.status_key || "unknown"}`;
@@ -162,9 +211,10 @@
     if (row.is_me) item.classList.add("self");
     if (highlight && !row.is_me && row.killed_me) item.classList.add("killed-me");
     const summary = document.createElement("summary");
-    const name = text("strong", "player-name", row.display_name || row.name);
-    const vehicle = text("span", "vehicle", row.vehicle || "?");
-    name.title = row.name; vehicle.title = row.vehicle || "?";
+    const previous = rosterCells.get(row.name);
+    const name = scrollingCell("strong", "player-name", row.name, previous?.name);
+    const vehicle = scrollingCell("span", "vehicle", row.vehicle || "?", previous?.vehicle);
+    rosterCells.set(row.name, {name, vehicle});
     const status = row.status || label("unknownStatus"), seconds = Number(row.status_time) || 0;
     const timestamp = seconds ? ` ${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(Math.floor(seconds % 60)).padStart(2, "0")}` : "";
     summary.title = `${row.name} · ${status}${timestamp}${row.killed_me ? ` · ${label("killedMe", row.killed_me)}` : ""}`;
@@ -220,6 +270,12 @@
     $("count").textContent = label("playerCount", needle || hiddenLeft ? `${shown}/${total}` : total);
     if (hiddenLeft) root.append(text("p", "hidden-count", label("hiddenCount", hiddenLeft)));
     if (!shown) root.append(text("p", "no-results", label(needle ? "noMatch" : total && hiddenLeft === total ? "everyoneLeft" : "waitingRoster")));
+    for (const [key, {name, vehicle}] of rosterCells) {
+      if (root.contains(name)) continue;
+      releaseTextCell(name);
+      releaseTextCell(vehicle);
+      rosterCells.delete(key);
+    }
     root.scrollTop = scrollTop;
   }
   $("search").addEventListener("input", renderRoster);

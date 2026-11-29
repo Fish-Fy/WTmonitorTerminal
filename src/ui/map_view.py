@@ -17,6 +17,7 @@ import math
 from collections import deque
 from dataclasses import dataclass
 from functools import cache
+from itertools import chain
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -24,11 +25,12 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QSignalBlocker, Qt, Signal, QRect, QRectF, QPointF, QTimer
 from PySide6.QtGui import (
     QBrush, QColor, QCursor, QFont, QFontDatabase, QImage, QPen, QPixmap, QAction, QKeySequence, QPainter, QPolygonF, QPainterPath,
+    QTransform,
 )
 from PySide6.QtWidgets import (
     QGraphicsScene, QGraphicsView, QGraphicsPixmapItem, QGraphicsItem,
     QGraphicsPolygonItem, QGraphicsLineItem, QGraphicsRectItem,
-    QGraphicsEllipseItem, QGraphicsPathItem, QGraphicsSimpleTextItem, QMenu, QInputDialog, QMessageBox,
+    QGraphicsEllipseItem, QGraphicsPathItem, QGraphicsSimpleTextItem, QInputDialog, QMessageBox,
     QStyle, QStyleOptionGraphicsItem, QRubberBand, QGraphicsItemGroup, QComboBox, QLabel, QPushButton, QDialog, QCheckBox,
 )
 
@@ -37,6 +39,7 @@ from ..store import scheme_edit
 from ..store.models import Marker, PathLink, Scheme, MARKER_TYPES, MARKER_TYPE_CHOICES, HIDDEN_TYPES
 from ..store.areas import AREA_SHAPES, AREA_TYPES, MAX_AREAS, Area
 from ..agent.mapobj import MapObj, TEAM_COLORS
+from ..agent.live_maps import map_geometry, map_grid_bounds
 from ..agent.threatwatch import RADIUS_MAX, RADIUS_MIN   # 判定与绘制共用同一个半径下限
 from ..agent.fitting import (
     ACTIVITY_FILL_RANGE, DEFAULT_ACTIVITY_FILL, DEFAULT_FOLLOW_ZOOM, FOLLOW_ZOOM_RANGE,
@@ -58,6 +61,8 @@ from ..agent.fire_control_guidance import course_aligned, runway_approach
 from .area_editor import AreaEditor
 from .area_items import AreaBoundaryOverlay, AreaItem
 from .scheme_path_item import SchemePathItem, visible_link_pairs
+from .submenu_aim import AimMenu
+from .radio_overlay import paint_radio_alerts
 
 
 if TYPE_CHECKING:
@@ -77,6 +82,7 @@ ANNOTATION_OUTLINE_PX = 10.0
 ANNOTATION_FADE_PX = 42.0
 PLAYER_LAYER = 42.0
 TEAMMATE_TRAIL_SECONDS = 45.0
+GROUND_BATTLE_AIRCRAFT_TRAIL_SECONDS = 10.0
 TEAMMATE_FRAME_GAP_SECONDS = 2.0
 TEAMMATE_DEATH_SECONDS = 9 * 60
 NEARBY_DEATH_SECONDS = 90
@@ -180,15 +186,20 @@ class MarkerItem(QGraphicsPixmapItem):
         return f"[{tr(tname)}] {lbl}({self.marker.cx:.3f},{self.marker.cy:.3f}){note}"
 
 
+@dataclass(slots=True)
+class TrackPoint:
+    position: Position
+    expires_at: float | None
+    segment: tuple[QGraphicsLineItem, ...] = ()
+
+
 class TrackState:
     """玩家的轨迹状态。"""
-    __slots__ = ("points", "dead", "last_seen", "seg_items")
+    __slots__ = ("points", "dead")
 
     def __init__(self):
-        self.points: list[tuple[float, float]] = []   # 像素点
+        self.points: deque[TrackPoint] = deque()
         self.dead: bool = False
-        self.last_seen: tuple[float, float] | None = None
-        self.seg_items: list[tuple[QGraphicsLineItem, ...]] = []  # 每段的描边和线芯一起管理
 
 
 @dataclass(slots=True)
@@ -216,7 +227,7 @@ def _nearby_death_groups(deaths: list[TeammateDeath]) -> list[list[Position]]:
 
 
 @cache
-def _teammate_death_count_font() -> QFont:
+def _map_label_font() -> QFont:
     font_path = Path(__file__).resolve().parents[2] / "assets/fonts/rajdhani/Rajdhani-Bold.ttf"
     font_id = QFontDatabase.addApplicationFont(str(font_path))
     families = QFontDatabase.applicationFontFamilies(font_id) if font_id >= 0 else []
@@ -226,12 +237,81 @@ def _teammate_death_count_font() -> QFont:
     return font
 
 
+class FixedMapGrid(QGraphicsRectItem):
+    """World-aligned grid with partial edge cells and a metric scale bar."""
+
+    def configure(self, area, info, image_width, image_height):
+        self.setRect(area)
+        x, y, width, height = map_geometry(info)
+        self.origin = QPointF((info.grid_zero[0] - x) / width * image_width,
+                              (y - info.grid_zero[1]) / height * image_height)
+        self.step = (info.grid_steps[0] / width * image_width,
+                     info.grid_steps[1] / height * image_height)
+        self.metres = info.grid_steps[0]
+
+    def cells(self, axis):
+        area = self.rect()
+        start, end = (area.left(), area.right()) if axis == 0 else (area.top(), area.bottom())
+        origin = self.origin.x() if axis == 0 else self.origin.y()
+        step = self.step[axis]
+        return [(index, origin + index * step, origin + (index + .5) * step)
+                for index in range(math.floor((start - origin) / step), math.ceil((end - origin) / step))]
+
+    def paint(self, painter, option, widget=None):
+        area = self.rect()
+        column, row = self.step
+        painter.save()
+        painter.setClipRect(area, Qt.ClipOperation.IntersectClip)
+        pen = QPen(QColor(11, 16, 23, 142), 1)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.drawRect(area)
+        for _, x, _ in self.cells(0):
+            painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
+        for _, y, _ in self.cells(1):
+            painter.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+
+        font = QFont(_map_label_font())
+        font.setPixelSize(max(1, round(min(column, row) * 0.20)))
+        labels = QPainterPath()
+        for axis in (0, 1):
+            for index, _, center in self.cells(axis):
+                if index < 0:
+                    continue
+                if axis == 0:
+                    label, x, y = str(index + 1), center, area.top() + .13 * row
+                else:
+                    label, x, y = chr(ord('a') + index), area.left() + .10 * column, center
+                glyph = QPainterPath()
+                glyph.addText(QPointF(), font, label)
+                center = QPointF(x, y) - glyph.boundingRect().center()
+                labels.addPath(glyph.translated(center))
+        outline = QPen(QColor(247, 249, 252, 205), 2)
+        outline.setCosmetic(True)
+        painter.strokePath(labels, outline)
+        painter.fillPath(labels, QColor(15, 20, 26))
+        # A bar of one cell shows the same world distance as the grid spacing.
+        bar_width = min(column, area.width() * .4)
+        distance = self.metres * bar_width / column
+        right, bottom = area.right() - .12 * column, area.bottom() - .06 * row
+        label = QPainterPath()
+        label.addText(QPointF(), font, f"{distance:g} m")
+        label.translate(right - bar_width / 2 - label.boundingRect().center().x(),
+                        bottom - .05 * row - label.boundingRect().bottom())
+        painter.strokePath(label, outline)
+        painter.fillPath(label, QColor(15, 20, 26))
+        painter.setPen(QPen(QColor(15, 20, 26), max(1, row * .025)))
+        painter.drawLine(QPointF(right - bar_width, bottom), QPointF(right, bottom))
+        painter.restore()
+
+
 class MapView(QGraphicsView):
     active_scheme_changed = Signal()
     # 归一化半径(= 可视区边长 × 比例, 换图时重算)变化 → 通知主窗口, 判定与画的是同一个圈
     guard_radius_changed = Signal(float)
     overlay_items_changed = Signal()      # 叠加显示开关变了 → 主窗口把开关存进 ui_state.json
     display_settings_changed = Signal()
+    fixed_crop_changed = Signal(bool)
     interaction_changed = Signal()
 
     def __init__(self, win: "MainWindow", parent=None):
@@ -257,6 +337,28 @@ class MapView(QGraphicsView):
         self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
 
         self._base: QGraphicsPixmapItem | None = None
+        self._radio_info = None
+        self._radio_timer = QTimer(self)
+        self._radio_timer.setInterval(100)
+        self._radio_timer.timeout.connect(self._update_radio_overlay)
+        self._radio_timer.start()
+        self.fixed_crop = False
+        self._map_grid = None
+        self._laying_out_crop = False
+        self._fixed_grid = FixedMapGrid()
+        self._fixed_grid.setZValue(1)
+        self._fixed_grid.setAcceptedMouseButtons(Qt.NoButton)
+        self._fixed_grid.hide()
+        self._scene.addItem(self._fixed_grid)
+        self._task_crop = QGraphicsRectItem()
+        pen = QPen(QColor("#f2c94c"), 2, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        self._task_crop.setPen(pen)
+        self._task_crop.setBrush(Qt.NoBrush)
+        self._task_crop.setZValue(44)
+        self._task_crop.setAcceptedMouseButtons(Qt.NoButton)
+        self._task_crop.hide()
+        self._scene.addItem(self._task_crop)
         self._img_w = 512.0
         self._img_h = 512.0
         self._marker_items: dict[str, MarkerItem] = {}
@@ -301,6 +403,7 @@ class MapView(QGraphicsView):
         self._teammate_positions: list[Observation] = []
         self._teammate_frame_at: float | None = None
         self._teammate_segments: deque[tuple[float, Position, Position]] = deque()
+        self._teammate_aircraft_segments: deque[tuple[float, Position, Position]] = deque()
         self._teammate_trail_items: list[QGraphicsPathItem] = []
         for color, width, layer in ((QColor(14, 21, 32, 205), 3.2, 8.8),
                                     (QColor(113, 170, 255, 235), 1.6, 8.9)):
@@ -311,9 +414,9 @@ class MapView(QGraphicsView):
             item.setZValue(layer)
             item.setAcceptedMouseButtons(Qt.NoButton)
             self._teammate_trail_items.append(item)
-        self._teammate_trail_timer = QTimer(self)
-        self._teammate_trail_timer.setInterval(200)
-        self._teammate_trail_timer.timeout.connect(self._expire_teammate_trail)
+        self._trail_timer = QTimer(self)
+        self._trail_timer.setInterval(200)
+        self._trail_timer.timeout.connect(self._expire_trails)
 
         # 自己的阵亡标记保留到清场，队友标记按每次阵亡独立计时。
         self._event_items: list = []
@@ -427,6 +530,15 @@ class MapView(QGraphicsView):
         """当前横幅文字(测试用; 空表示没有提示)。"""
         return getattr(self, "_banner_text", "")
 
+    def _update_radio_overlay(self):
+        store = getattr(self.win, "_radio_alerts", None)
+        if store is not None and store.alerts:
+            self.viewport().update()
+
+    def drawForeground(self, painter, rect):
+        super().drawForeground(painter, rect)
+        paint_radio_alerts(self, painter)
+
     # ---- 叠加层接口 ----
     def set_attitude(self, att: Attitude | None) -> None:
         self.overlay.set_attitude(att)
@@ -489,6 +601,12 @@ class MapView(QGraphicsView):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._pin_overlay()
+        if self._laying_out_crop:
+            return
+        if self.fixed_crop and self._base is not None:
+            if not self._layout_fixed_crop():
+                self.fit_whole_map()
+            return
         if self._area_editor:
             return
         # 窗口尺寸变了 => 正方形裁剪与缩放要按新尺寸重算(否则 fit 是按旧边长算的, 视口不再方正)
@@ -515,6 +633,8 @@ class MapView(QGraphicsView):
         self.display_settings_changed.emit()
 
     def set_follow_player(self, on: bool) -> None:
+        if on:
+            self.set_fixed_crop(False)
         self.settings.follow_player = bool(on)
         if on:
             self._fit_locked = True
@@ -553,8 +673,94 @@ class MapView(QGraphicsView):
         self._pin_overlay()
 
     def show_whole_map(self) -> None:
+        self.set_fixed_crop(False)
         self.user_adjusted_view()
         self.fit_whole_map()
+
+    def set_fixed_crop(self, enabled: bool) -> None:
+        if self.fixed_crop == enabled:
+            return
+        self.fixed_crop = enabled
+        if enabled:
+            self.settings.follow_player = False
+            self._fit_box = None
+            self._pan_position = None
+            self.viewport().unsetCursor()
+        if not self._layout_fixed_crop() and not self.fit_activity_area():
+            self.fit_whole_map()
+        self.fixed_crop_changed.emit(enabled)
+        self.display_settings_changed.emit()
+
+    def fixed_crop_active(self) -> bool:
+        return self._fixed_grid.isVisible()
+
+    def set_map_info(self, info) -> None:
+        if info == self._radio_info:
+            return
+        self._radio_info = info
+        self._map_grid = map_grid_bounds(info)
+        if self.fixed_crop:
+            if not self._layout_fixed_crop():
+                self.fit_whole_map()
+            self.display_settings_changed.emit()
+
+    def clear_map_grid(self) -> None:
+        self._radio_info = None
+        self._map_grid = None
+        if self.fixed_crop_active():
+            self._layout_fixed_crop()
+            self.fit_whole_map()
+            self.display_settings_changed.emit()
+
+    def set_task_crop(self, bounds) -> None:
+        self._task_crop.hide()
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 4:
+            return
+        if not all(type(value) in (int, float) and math.isfinite(value) for value in bounds):
+            return
+        left, top, right, bottom = bounds
+        if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+            return
+        self._task_crop.setRect(QRectF(left * self._img_w, top * self._img_h,
+                                      (right - left) * self._img_w, (bottom - top) * self._img_h))
+        self._task_crop.show()
+
+    def _layout_fixed_crop(self) -> bool:
+        valid_steps = (self._radio_info is not None
+                       and all(math.isfinite(step) and step > 0 for step in self._radio_info.grid_steps))
+        if not self.fixed_crop or self._map_grid is None or self._base is None or not valid_steps:
+            if self.fixed_crop_active():
+                self._fixed_grid.hide()
+                self.setSceneRect(QRectF())
+                self._laying_out_crop = True
+                try:
+                    self.setViewportMargins(0, 0, 0, 0)
+                finally:
+                    self._laying_out_crop = False
+            return False
+
+        left, top, right, bottom = self._map_grid
+        area = QRectF(left * self._img_w, top * self._img_h,
+                      (right - left) * self._img_w, (bottom - top) * self._img_h)
+        room = self.contentsRect()
+        width, height = max(1, room.width()), max(1, room.height())
+        scale = min(width / area.width(), height / area.height())
+        pad_x = width - max(1, round(scale * area.width()))
+        pad_y = height - max(1, round(scale * area.height()))
+        self._laying_out_crop = True
+        try:
+            self.setViewportMargins(pad_x // 2, 0, pad_x - pad_x // 2, pad_y)
+            self.setSceneRect(area)
+            self._fixed_grid.configure(area, self._radio_info, self._img_w, self._img_h)
+            self._fixed_grid.show()
+            transform = QTransform.fromScale(scale, scale)
+            transform.translate(-area.left(), -area.top())
+            self.setTransform(transform)
+        finally:
+            self._laying_out_crop = False
+        self._strip_h = 0
+        self._refresh_fitted_view()
+        return True
 
     def end_editing(self) -> None:
         self.cancel_area_edit()
@@ -575,6 +781,10 @@ class MapView(QGraphicsView):
         """
         if not self.activity_fit_available():
             return
+        if self.fixed_crop:
+            self._fit_locked = False
+            self.set_fixed_crop(False)
+            return
         if self._fit_locked:
             self.settings.follow_player = False
             self.reset_fit_lock()
@@ -587,7 +797,8 @@ class MapView(QGraphicsView):
 
     def activity_fit_enabled(self) -> bool:
         """当前是否启用自动放大地图。"""
-        return not self._fit_locked and self._area_editor is None and self.activity_fit_available()
+        return (not self.fixed_crop and not self._fit_locked and self._area_editor is None
+                and self.activity_fit_available())
 
     def activity_fit_available(self) -> bool:
         return not (self._aircraft_active or self.air_map_active)
@@ -697,6 +908,10 @@ class MapView(QGraphicsView):
         visible_h = vh / scale / max(self._img_h, 1.0)   # 视口高度换算成归一化高度
         self.centerOn(cx * self._img_w, (world_top + visible_h / 2.0) * self._img_h)
         self._strip_h = max(0, vh - square)
+        self._refresh_fitted_view()
+        return True
+
+    def _refresh_fitted_view(self) -> None:
         self._zoom = float(self.transform().m11())
         self._rebuild_marker_sizes()          # 标点尺寸随缩放而变(封顶), 尺寸真变了才重建
         # 可视区边长变了 ⇒ 按"边长 × 比例"重算半径(圈的屏幕大小因此恒定), 并同步判定
@@ -706,10 +921,11 @@ class MapView(QGraphicsView):
                                  public_layout=self._public_layout)
         self._pin_overlay()
         self.guard_radius_changed.emit(self._guard_radius)
-        return True
 
     def fit_whole_map(self) -> None:
         """完整底图顶部对齐；不把整图冒充已识别的任务活动区。"""
+        if self.fixed_crop_active():
+            return
         previous = self._fit_box
         try:
             self._fit_box = (0.5, 0.5, 1.0)
@@ -720,6 +936,9 @@ class MapView(QGraphicsView):
     # ---- 缩放 ----
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.MiddleButton:
+            if self.fixed_crop_active():
+                e.accept()
+                return
             self._pan_position = e.position().toPoint()
             self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
             e.accept()
@@ -876,7 +1095,7 @@ class MapView(QGraphicsView):
         super().keyPressEvent(e)
 
     def wheelEvent(self, event):
-        if self._area_editor and self._area_editor.pressed is not None:
+        if self.fixed_crop_active() or (self._area_editor and self._area_editor.pressed is not None):
             event.accept()
             return
         if event.modifiers() & Qt.ControlModifier:
@@ -903,7 +1122,8 @@ class MapView(QGraphicsView):
             self.cancel_area_edit()
         self._scene_name = scene
 
-    def load_image(self, img: QImage, *, new_scene: bool = False):
+    def load_image(self, img: QImage, *, new_scene: bool = False, map_info=None):
+        self._radio_info = map_info
         pm = QPixmap.fromImage(img)
         first = self._base is None
         dimensions_changed = first or (pm.width(), pm.height()) != (self._img_w, self._img_h)
@@ -916,9 +1136,10 @@ class MapView(QGraphicsView):
         self._img_w = max(pm.width(), 1)
         self._img_h = max(pm.height(), 1)
         self._scene.setSceneRect(0, 0, self._img_w, self._img_h)
+        self._map_grid = map_grid_bounds(map_info)
         if trail is not None:
             self.restore_player_trail(trail)
-        if dimensions_changed and self._teammate_segments:
+        if dimensions_changed and (self._teammate_segments or self._teammate_aircraft_segments):
             self._redraw_teammate_trail()
         if dimensions_changed and self._teammate_deaths:
             self._redraw_teammate_deaths()
@@ -928,6 +1149,10 @@ class MapView(QGraphicsView):
             item.layout_on_map(self._img_w, self._img_h)
         if self._area_editor:
             self._area_editor.redraw()
+        if self.fixed_crop:
+            if not self._layout_fixed_crop():
+                self.fit_whole_map()
+            return
         if self.settings.follow_player:
             if (first or new_scene) and self._area_editor is None and (
                     self._player_obj is None or self._objs_stale):
@@ -946,6 +1171,7 @@ class MapView(QGraphicsView):
         return list(self._last_objs)
 
     def show_waiting_for_map(self, message: str) -> None:
+        self.clear_map_grid()
         self.clear_objects()
         if self._base is not None:
             self._scene.removeItem(self._base)
@@ -1005,7 +1231,7 @@ class MapView(QGraphicsView):
         self._set_banner(tr(BANNER_STALE) if stale else None)
 
     def set_map_objects(self, objs: list[MapObj], *, record_tracks: bool = True,
-                        stale: bool = False, public_layout: bool = False):
+                        stale: bool = False, public_layout: bool = False, ground_battle: bool = False):
         """画这一帧地图对象。
 
         `objs` 为空**不等于**"地图上什么都没有"：真机实测游戏在**部署界面/阵亡等待界面**
@@ -1105,7 +1331,7 @@ class MapView(QGraphicsView):
             px, py = p.x * self._img_w, p.y * self._img_h
             self._obj_items.append(self._add_player(p))
             if record_tracks and not stale and not public_layout:
-                self._update_player_track(px, py)
+                self._update_player_track(px, py, short_trail=ground_battle and p.type == "aircraft")
             self._last_player_xy = (px, py)
             # 同一个圈包含淡白填充和虚线边缘。
             if self.settings.guard_circle:
@@ -1127,12 +1353,12 @@ class MapView(QGraphicsView):
 
         # 队友轨迹与死亡(基于友方单位)
         if record_tracks and not stale and not public_layout:
-            self._update_teammate_tracks(units)
+            self._update_teammate_tracks(units, ground_battle=ground_battle)
         # "缓存/上一帧"的那一帧淡显, 实时帧恢复不透明
         self._set_objs_opacity(stale)
         self._refresh_fire_control_guides(objs)
 
-    def _update_player_track(self, px: float, py: float):
+    def _update_player_track(self, px: float, py: float, *, short_trail: bool):
         s = self.settings
         if not s.player_trail:
             return
@@ -1140,23 +1366,24 @@ class MapView(QGraphicsView):
         if st.dead:
             # 复活: 重置轨迹
             st.dead = False
-            st.last_seen = None
-            st.points.clear()
             self._clear_track_items(st)
+            st.points.clear()
+        now = monotonic()
+        last = st.points[-1] if st.points else None
+        connected = (last is not None and short_trail == (last.expires_at is not None)
+                     and (last.expires_at is None or last.expires_at > now))
         # 坐标跳变只断开轨迹。
-        if st.last_seen is not None:
-            lx, ly = st.last_seen
-            dpx, dpy = px - lx, py - ly
-            dist = math.hypot(dpx, dpy) / self._img_w   # 归一化距离
-            if dist > s.trail_jump_thresh:
-                st.points.clear()
-                self._clear_track_items(st)
-        st.last_seen = (px, py)
-        self._append_player_track(st, px, py)
+        if connected and math.dist(last.position, (px, py)) / self._img_w > s.trail_jump_thresh:
+            self._clear_track_items(st)
+            st.points.clear()
+            connected = False
+        expires_at = now + GROUND_BATTLE_AIRCRAFT_TRAIL_SECONDS if short_trail else None
+        self._append_player_track(st, TrackPoint((px, py), expires_at), connected)
 
-    def _append_player_track(self, st: TrackState, px: float, py: float) -> None:
-        if st.points:
-            prev = st.points[-1]
+    def _append_player_track(self, st: TrackState, point: TrackPoint, connected: bool) -> None:
+        if connected:
+            prev = st.points[-1].position
+            px, py = point.position
             segment_items = []
             # 所有描边都在线芯下方，避免相邻线段的描边盖住转角。
             for color, width, layer in (("#181818", 4.0, 27.0), ("#ffffff", 2.0, 28.0)):
@@ -1165,20 +1392,24 @@ class MapView(QGraphicsView):
                 pen.setCapStyle(Qt.RoundCap)
                 item = self._scene.addLine(prev[0], prev[1], px, py, pen)
                 item.setZValue(layer)
+                item.setVisible(self.settings.player_trail)
                 segment_items.append(item)
-            st.seg_items.append(tuple(segment_items))
-        st.points.append((px, py))
+            point.segment = tuple(segment_items)
+            if point.expires_at is not None and not self._trail_timer.isActive():
+                self._trail_timer.start()
+        st.points.append(point)
         if len(st.points) > self.settings.trail_max:
-            if st.seg_items:
-                for item in st.seg_items.pop(0):
-                    self._scene.removeItem(item)
-            st.points.pop(0)
+            st.points.popleft()
+            if st.points:
+                self._remove_track_segment(st.points[0])
 
     def player_trail_snapshot(self):
         track = self._tracks.get("__player__")
         if track is None:
             return None
-        return tuple((x / self._img_w, y / self._img_h) for x, y in track.points), track.dead
+        points = tuple((point.position[0] / self._img_w, point.position[1] / self._img_h,
+                        point.expires_at, bool(point.segment)) for point in track.points)
+        return points, track.dead
 
     def restore_player_trail(self, snapshot) -> None:
         old = self._tracks.pop("__player__", None)
@@ -1188,20 +1419,21 @@ class MapView(QGraphicsView):
             return
         points, dead = snapshot
         track = TrackState()
-        for x, y in points:
-            self._append_player_track(track, x * self._img_w, y * self._img_h)
+        now = monotonic()
+        for x, y, expires_at, connected in points:
+            point = TrackPoint((x * self._img_w, y * self._img_h), expires_at)
+            self._append_player_track(track, point, connected and (expires_at is None or expires_at > now))
         track.dead = dead
-        track.last_seen = track.points[-1] if track.points else None
-        for segment in track.seg_items:
-            for item in segment:
-                item.setVisible(self.settings.player_trail)
         self._tracks["__player__"] = track
 
+    def _remove_track_segment(self, point: TrackPoint) -> None:
+        for item in point.segment:
+            self._scene.removeItem(item)
+        point.segment = ()
+
     def _clear_track_items(self, st: TrackState):
-        for segment in st.seg_items:
-            for item in segment:
-                self._scene.removeItem(item)
-        st.seg_items.clear()
+        for point in st.points:
+            self._remove_track_segment(point)
 
     def _add_own_death_cross(self, px: float, py: float):
         if not self.settings.own_deaths:
@@ -1218,7 +1450,7 @@ class MapView(QGraphicsView):
             item.setVisible(not self._aircraft_active)
         self._event_items.extend((l1, l2))
 
-    def _update_teammate_tracks(self, units: list[MapObj]):
+    def _update_teammate_tracks(self, units: list[MapObj], *, ground_battle: bool):
         s = self.settings
         now = monotonic()
         previous = self._teammate_positions
@@ -1237,17 +1469,25 @@ class MapView(QGraphicsView):
         if s.teammate_trails:
             matches = match_teammates(previous, current, min(s.trail_jump_thresh, 0.02),
                                       air_distance=s.trail_jump_thresh)
-            segments = [(now, previous[old][1], current[new][1]) for old, new, continuous in matches
-                        if continuous and previous[old][1] != current[new][1]]
-            if segments:
-                self._teammate_segments.extend(segments)
+            changed = False
+            for old, new, continuous in matches:
+                kind, end = current[new]
+                start = previous[old][1]
+                if not continuous or start == end:
+                    continue
+                if ground_battle and kind == "aircraft":
+                    self._teammate_aircraft_segments.append((now, start, end))
+                else:
+                    self._teammate_segments.append((now, start, end))
+                changed = True
+            if changed:
                 self._redraw_teammate_trail()
-                if not self._teammate_trail_timer.isActive():
-                    self._teammate_trail_timer.start()
+                if not self._trail_timer.isActive():
+                    self._trail_timer.start()
 
     def _redraw_teammate_trail(self):
         path = QPainterPath()
-        for _, (x1, y1), (x2, y2) in self._teammate_segments:
+        for _, (x1, y1), (x2, y2) in chain(self._teammate_segments, self._teammate_aircraft_segments):
             # 每段都从本队友的上一帧位置开始，Qt 不会连接不同线段的端点。
             path.moveTo(x1 * self._img_w, y1 * self._img_h)
             path.lineTo(x2 * self._img_w, y2 * self._img_h)
@@ -1255,15 +1495,26 @@ class MapView(QGraphicsView):
             item.setPath(path)
             item.setVisible(self.settings.teammate_trails)
 
-    def _expire_teammate_trail(self):
-        cutoff = monotonic() - TEAMMATE_TRAIL_SECONDS
-        count = len(self._teammate_segments)
-        while self._teammate_segments and self._teammate_segments[0][0] <= cutoff:
-            self._teammate_segments.popleft()
-        if len(self._teammate_segments) != count:
+    def _expire_trails(self):
+        now = monotonic()
+        teammate_changed = False
+        for segments, seconds in ((self._teammate_segments, TEAMMATE_TRAIL_SECONDS),
+                                  (self._teammate_aircraft_segments, GROUND_BATTLE_AIRCRAFT_TRAIL_SECONDS)):
+            while segments and segments[0][0] <= now - seconds:
+                segments.popleft()
+                teammate_changed = True
+        if teammate_changed:
             self._redraw_teammate_trail()
-        if not self._teammate_segments:
-            self._teammate_trail_timer.stop()
+        timed_player_segments = False
+        for track in self._tracks.values():
+            for point in track.points:
+                if point.segment and point.expires_at is not None:
+                    if point.expires_at <= now:
+                        self._remove_track_segment(point)
+                    else:
+                        timed_player_segments = True
+        if not (timed_player_segments or self._teammate_segments or self._teammate_aircraft_segments):
+            self._trail_timer.stop()
 
     def queue_teammate_death(self, name: str, match_time: float, local_time: float) -> None:
         if self.settings.teammate_deaths:
@@ -1332,7 +1583,7 @@ class MapView(QGraphicsView):
             outline.setAcceptedMouseButtons(Qt.NoButton)
             if count > 1:
                 label = QGraphicsSimpleTextItem(str(count), item)
-                font = _teammate_death_count_font()
+                font = _map_label_font()
                 label.setFont(font)
                 label.setBrush(QBrush(QColor("#f0ede4")))
                 label.setAcceptedMouseButtons(Qt.NoButton)
@@ -1665,7 +1916,8 @@ class MapView(QGraphicsView):
         self._teammate_death_matcher.reset()
         self._teammate_frame_at = None
         self._teammate_segments.clear()
-        self._teammate_trail_timer.stop()
+        self._teammate_aircraft_segments.clear()
+        self._trail_timer.stop()
         self._redraw_teammate_trail()
         self._teammate_deaths.clear()
         self._teammate_death_timer.stop()
@@ -1678,6 +1930,7 @@ class MapView(QGraphicsView):
 
     def on_reconnect(self):
         """重连或场景切换时清除轨迹与事件标记, 避重生直线。"""
+        self.set_task_crop(None)
         self.clear_trail()
         self._last_player_xy = None
         # 换图/重连: 上一张图的对象不能留在新图上(新图的位置全变了), 等下一帧重新画
@@ -1823,10 +2076,10 @@ class MapView(QGraphicsView):
         self.refresh_annotation_proximity()
 
     def area_creation_menu(self, parent):
-        menu = QMenu(tr("绘制区域"), parent)
+        menu = AimMenu(tr("绘制区域"), parent)
         menu.setEnabled(self._scheme is not None and self._base is not None)
         for kind, label in AREA_TYPES.items():
-            shapes_menu = menu.addMenu(tr(label))
+            shapes_menu = menu.add_submenu(tr(label))
             for mode, shape_label in AREA_DRAW_MODES:
                 shapes_menu.addAction(tr(shape_label), lambda k=kind, m=mode: self.start_area_edit(k, m))
         return menu
@@ -1853,11 +2106,11 @@ class MapView(QGraphicsView):
             self.interaction_changed.emit()
 
     def add_area_actions(self, menu, area):
-        types = menu.addMenu(tr("更改区域类型"))
+        types = menu.add_submenu(tr("更改区域类型"))
         for kind, label in AREA_TYPES.items():
             action = types.addAction(tr(label), lambda k=kind: self._change_area_type(area, k))
             action.setEnabled(kind != area.type)
-        shapes_menu = menu.addMenu(tr("重画边界"))
+        shapes_menu = menu.add_submenu(tr("重画边界"))
         for mode, label in AREA_DRAW_MODES:
             shapes_menu.addAction(tr(label), lambda m=mode: self.start_area_edit(area.type, m, area))
         menu.addAction(tr("删除区域"), lambda: self._save_area_change(area, None))
@@ -1919,7 +2172,9 @@ class MapView(QGraphicsView):
         # A shortcut can reach the focused map while the pointer is over the popup.
         self._menu_position = pos
         try:
-            menu.exec(self.viewport().mapToGlobal(pos))
+            viewport = self.viewport()
+            bounds = QRect(viewport.mapToGlobal(viewport.rect().topLeft()), viewport.size())
+            menu.exec_in_bounds(viewport.mapToGlobal(pos), bounds)
         finally:
             self._menu_position = None
             menu.deleteLater()
@@ -2067,11 +2322,11 @@ class MapView(QGraphicsView):
                 item.setPos(points[m.id])
                 item.setZValue(3)
 
-    def _marker_menu(self, pos) -> QMenu:
+    def _marker_menu(self, pos) -> AimMenu:
         annotations = [it for it in self.items(pos) if self._editable_annotation(it)]
         item = self._annotation_at(pos, annotations)
         gpos = self.mapToScene(pos)
-        menu = QMenu(self)
+        menu = AimMenu(self)
         hits = [hit for hit in annotations if isinstance(hit, AreaItem)]
         selected = self.selected_annotations()
         if isinstance(item, MarkerItem) and not item.isSelected() and not (selected.markers or selected.areas):
@@ -2109,7 +2364,7 @@ class MapView(QGraphicsView):
             _conn2.triggered.connect(lambda: self._start_connect(item))
             menu.addAction(_conn2)
         else:
-            add = menu.addMenu(tr("添加标点"))
+            add = menu.add_submenu(tr("添加标点"))
             for key, name in MARKER_TYPE_CHOICES:
                 act = QAction(tr(name), add)
                 act.triggered.connect(lambda _=False, k=key: self._add_marker_at(gpos, k))
@@ -2117,7 +2372,7 @@ class MapView(QGraphicsView):
         menu.addMenu(self.area_creation_menu(menu))
         for hit in hits:
             number = self._scheme.areas.index(hit.area) + 1
-            self.add_area_actions(menu.addMenu(f"{tr(AREA_TYPES[hit.area.type])} {number}"), hit.area)
+            self.add_area_actions(menu.add_submenu(f"{tr(AREA_TYPES[hit.area.type])} {number}"), hit.area)
         self._add_clipboard_actions(menu, selected, pos)
         return menu
 
@@ -2155,8 +2410,8 @@ class MapView(QGraphicsView):
     def refresh_display(self):
         """开关改变后立即重绘，不依赖后续游戏帧。"""
         for track in self._tracks.values():
-            for segment in track.seg_items:
-                for item in segment:
+            for point in track.points:
+                for item in point.segment:
                     item.setVisible(self.settings.player_trail)
         for item in self._teammate_trail_items:
             item.setVisible(self.settings.teammate_trails)

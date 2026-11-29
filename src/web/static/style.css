@@ -43,6 +43,7 @@ h2 { margin: 0; font-size: 13px; }
 .roster-options { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 3px 8px; font-size: 11px; color: var(--dim); }
 .roster-options label { display: flex; align-items: center; gap: 3px; min-height: 26px; cursor: pointer; }
 .roster-options input { margin: 0; accent-color: var(--accent); }
+.roster-options input:not(:checked) { outline: 1px solid var(--border); outline-offset: -1px; }
 .roster-columns, .player > summary { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) 25px clamp(64px, 27%, 102px); align-items: center; gap: 5px; }
 .roster-columns { padding: 3px 8px 3px 20px; font-size: 10px; color: var(--dim); border-block: 1px solid var(--border); }
 .roster-columns span:nth-last-child(-n+2) { text-align: center; }
@@ -59,7 +60,12 @@ h2 { margin: 0; font-size: 13px; }
 .player > summary::-webkit-details-marker { display: none; }
 .player > summary::before { content: "▸"; position: absolute; left: 1px; color: var(--dim); font-size: 10px; }
 .player[open] > summary::before { content: "▾"; }
-.player-name, .vehicle { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.player-name, .vehicle { min-width: 0; overflow: hidden; white-space: nowrap; }
+.scroll-text { display: inline-block; }
+@media (prefers-reduced-motion: reduce) {
+  .player-name, .vehicle { text-overflow: ellipsis; }
+  .scroll-text { display: inline; }
+}
 .player-name { color: var(--text); font-weight: 400; }
 .vehicle { color: inherit; }
 .kills, .status { font-size: 11px; text-align: center; }

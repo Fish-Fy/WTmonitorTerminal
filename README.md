@@ -21,6 +21,9 @@ Windows 桌面战术面板，汇总 War Thunder 本地 `127.0.0.1:8111` 接口�
 
 - 实时战术地图、轨迹、出生点和占领区显示。
 - 地图缓存、地图库管理、人工命名和重复底图整理。
+- 实战地图可按实际网格和距离固定裁切。地图库可预览已收录的任务范围。
+- 地图坐标呼叫会闪烁提示，带方位的空袭呼叫会在地图边缘显示角度。
+- 战斗提示可选择翻译非中文聊天。默认关闭，开启后待翻译文本会发送给所选服务。
 - 地图标点、连线和路线规划，支持离线编辑。
 - 标点方案可绑定同图的多个任务，也可复制分享码。导入时先选地图，再预览点位与路线。
 - 本局载具识别、敌友分组和击杀统计。本人并入「我方」，优先显示带战队前缀的名字。
@@ -36,7 +39,7 @@ Windows 桌面战术面板，汇总 War Thunder 本地 `127.0.0.1:8111` 接口�
 
 程序只读取本地战术接口，不注入、不读取游戏内存、不修改游戏文件。可显示的信息取决于游戏接口实际提供的数据。
 
-完整便携包使用空白昵称与默认配置，内置 227 张地图的底图、缩略图及可用的公开任务布局。首次使用后，个人地图、方案和界面偏好保存在程序目录的 `data` 中，昵称保存在 `config.yaml` 中。
+完整便携包使用空白昵称与默认配置，内置 228 张地图的底图、缩略图及可用的公开任务布局。首次使用后，个人地图、方案和界面偏好保存在程序目录的 `data` 中，昵称保存在 `config.yaml` 中。
 
 手机显示需在程序中手动开启，并使用面板列出的局域网地址。
 
@@ -99,6 +102,9 @@ Existing portable installations can use Check for Updates. Starting with v1.1.6,
 
 - Live tactical map with movement trails, spawn points, and capture zones.
 - Map caching and library management, including manual map naming and duplicate map cleanup.
+- Fixed Crop uses the live map's grid and distance scale. The map library can preview known mission boundaries.
+- Grid callouts flash on the map, and air raid callouts with a bearing display the direction at the map edge.
+- Optional Chinese translation of non-Chinese chat. When enabled, text selected for translation is sent to the chosen provider.
 - Map markers, links, and route planning, with offline editing.
 - Bind a marker plan to multiple missions on the same map, or copy a share code. When importing, select the map first, then preview the markers and routes.
 - In-match vehicle identification, friendly and enemy grouping, and kill counts. Your own entry appears under **Allies**, using your squadron tag when available.

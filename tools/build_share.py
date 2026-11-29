@@ -68,10 +68,12 @@ def audit_code(code, tokens, location, findings, filenames):
 def bundle_maps(payload):
     from PIL import Image
     from src.agent.mapimg import DUP_SKIP, safe_scene_name
+    from src.agent.bundled_maps import TASK_CROPS_UPDATE, public_layout_key
     from src.ui.map_library import THUMB_PX
 
     root = ROOT / load_config(ROOT / "config.yaml").data_dir / "maps"
     allowed = set()
+    task_crops = {}
     for scene in sorted(root.iterdir()):
         if (scene.name.startswith(".") or scene.name in DUP_SKIP or not scene.is_dir()
                 or scene.is_symlink() or scene.is_junction()
@@ -113,13 +115,23 @@ def bundle_maps(payload):
             if meta.get("public_layouts"):
                 public["public_layouts"] = [
                     {**{key: layout[key] for key in ("id", "name", "source", "difficulty") if key in layout},
+                     **({"crop_bounds": [round(float(value), 6) for value in layout["crop_bounds"]]}
+                        if "crop_bounds" in layout else {}),
                      "objects": [{key: obj[key] for key in ("x", "y", "type", "color", "icon", "zone_label")
                                   if key in obj} for obj in layout["objects"]]}
                     for layout in meta["public_layouts"]]
+                bounds = {public_layout_key(layout): layout["crop_bounds"]
+                          for layout in public["public_layouts"] if "crop_bounds" in layout}
+                if bounds:
+                    task_crops[scene.name] = {"base_sha256": file_sha256(target / "base.png"), "layouts": bounds}
             (target / "meta.json").write_text(json.dumps(public, ensure_ascii=False), encoding="utf-8")
             allowed.add(relative / "meta.json")
     if not allowed:
         raise RuntimeError("没有找到可打包的地图底图")
+    if task_crops:
+        index = payload / "_internal" / TASK_CROPS_UPDATE
+        index.parent.mkdir(parents=True, exist_ok=True)
+        index.write_text(json.dumps(task_crops, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     return allowed
 
 
@@ -397,7 +409,9 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
     shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", licenses / "Python-LICENSE.txt")
     components = []
     for name in ("PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6", "httpx", "httpcore",
-                 "PyYAML", "certifi", "anyio", "idna", "h11", "typing_extensions", "Pillow", "numpy"):
+                 "PyYAML", "certifi", "anyio", "idna", "h11", "typing_extensions", "Pillow", "numpy",
+                 "winrt-runtime", "winrt-Windows.System", "winrt-Windows.Foundation",
+                 "winrt-Windows.Foundation.Collections", "winrt-Windows.Storage.Streams"):
         dist = distribution(name)
         components.append(f"{name} {dist.version}")
         for file in dist.files or []:

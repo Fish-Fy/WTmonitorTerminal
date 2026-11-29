@@ -7,7 +7,7 @@
   /mission.json            只有 {objectives, status}; **不含地图名**
   /map_info.json           地图几何 + map_generation(底图是否要重取的依据)
   /map.img?gen=N           512x512 战术地图, **JPEG**(约 347KB/次, 单次 ~375ms)
-  /gamechat?lastId=N       对局聊天(本项目未用)
+  /gamechat?lastId=N       对局聊天和快捷消息
 服务端串行处理请求: 拉大图要按 gen 变化才做, 否则会把 /state 等拖到超时。
 """
 from __future__ import annotations
@@ -128,6 +128,11 @@ class WTClient:
         r = await self._get("/mission.json")
         r.raise_for_status()
         return r.json()
+
+    async def fetch_gamechat(self, last_id: int = 0) -> list:
+        r = await self._get("/gamechat", params={"lastId": int(last_id)})
+        r.raise_for_status()
+        return r.json() if r.content.strip() else []
 
     async def fetch_map_objects(self) -> list:
         r = await self._get("/map_obj.json")

@@ -12,14 +12,13 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
-import subprocess
-import sys
 import tempfile
 from threading import Event, Lock
 from zipfile import BadZipFile, ZipFile
 
 import httpx
 
+from .external_process import start_system_program
 from .i18n import tr
 
 
@@ -412,25 +411,12 @@ def launch_installer(work, resources, *, parent_pid=None):
     script = (resources / "install_update.ps1").read_text(encoding="utf-8")
     command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    env = {key: value for key, value in os.environ.items() if not key.startswith("_PYI_")}
-    env.update(WT_UPDATE_PARENT=str(parent_pid if parent_pid is not None else os.getpid()),
-               WT_UPDATE_WORK=str(work),
-               PYINSTALLER_RESET_ENVIRONMENT="1")
-    if getattr(sys, "frozen", False):
-        import ctypes
-        env["PATH"] = os.pathsep.join(
-            path for path in env.get("PATH", "").split(os.pathsep)
-            if not Path(path.strip('"')).resolve().is_relative_to(resources.resolve()))
-        ctypes.windll.kernel32.SetDllDirectoryW(None)
-    try:
-        return subprocess.Popen(
-            [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
-            cwd=work.parent, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-    finally:
-        if getattr(sys, "frozen", False):
-            ctypes.windll.kernel32.SetDllDirectoryW(sys._MEIPASS)
+    return start_system_program(
+        [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
+        cwd=work.parent,
+        environment={"WT_UPDATE_PARENT": str(parent_pid if parent_pid is not None else os.getpid()),
+                     "WT_UPDATE_WORK": str(work), "PYINSTALLER_RESET_ENVIRONMENT": "1"},
+    )
 
 
 def mark_started():

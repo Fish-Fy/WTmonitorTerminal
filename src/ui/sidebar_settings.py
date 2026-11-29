@@ -69,6 +69,15 @@ class SidebarSettings(QScrollArea):
                         lambda: win.ui_prefs.nearby_death_popup, win.set_nearby_death_popup)
             self._check(combat, "combat_overlay_rows", tr("交战车型悬浮提示"),
                         lambda: win.ui_prefs.combat_overlay_rows, win.set_combat_overlay_rows)
+            self._check(combat, "chat_translation", tr("非中文聊天免费翻译"),
+                        lambda: win.ui_prefs.chat_translation, win.set_chat_translation)
+            translation_note = QLabel(tr("自动选择可用服务，仅发送非中文聊天正文。免费接口有额度或限流限制。"))
+            translation_note.setWordWrap(True)
+            translation_note.setProperty("muted", True)
+            combat.addWidget(translation_note)
+            self.translation_status = QLabel()
+            self.translation_status.setWordWrap(True)
+            combat.addWidget(self.translation_status)
             group = self._group(layout, tr("显示的面板"))
             for key, label, _visible in win.panel_menu_entries():
                 self._check(group, key, label,
@@ -97,6 +106,8 @@ class SidebarSettings(QScrollArea):
             self._field(group, tr("战局地图"), self.map_mode)
 
             group = self._group(layout, tr("视角"))
+            self._check(group, "fixed_crop", tr("固定裁切"), lambda: mv.fixed_crop, mv.set_fixed_crop)
+            self.checks["fixed_crop"].setToolTip(tr("按游戏地图的实际范围和每格米数裁切，保留边缘的不完整网格。"))
             self._check(group, "activity_fit", tr("自动放大地图"),
                         mv.activity_fit_enabled, lambda on: self._fit(on))
             self.activity_fill_spin = QSpinBox()
@@ -188,6 +199,9 @@ class SidebarSettings(QScrollArea):
         layout.addLayout(row)
 
     def refresh(self):
+        if hasattr(self, "translation_status"):
+            self.translation_status.setText(self.win._chat_status if self.win.ui_prefs.chat_translation
+                                            else tr("已关闭"))
         if self.section == "vehicle":
             self.hint.setText(tr("已显示") if self.win.map_view.overlay.flight_active else tr("已隐藏 · 仅限飞机"))
             blocker = QSignalBlocker(self.attitude_style)

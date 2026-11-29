@@ -31,6 +31,29 @@ def run():
         from src.updater import read_version
         from main import app_root, ensure_config, resource_root
 
+        if "--self-test-browser" in sys.argv:
+            from PySide6.QtCore import QTimer
+            from PySide6.QtWidgets import QDialog
+            from src.ui.browser_links import open_https_link
+            from src.ui.main_window import BILIBILI_PROFILE_URL
+            from src.updater import REPOSITORY
+
+            app = QApplication([])
+            for url in (BILIBILI_PROFILE_URL, f"https://github.com/{REPOSITORY}"):
+                dialog = QDialog()
+                watchdog = QTimer(dialog)
+                watchdog.setSingleShot(True)
+                watchdog.timeout.connect(dialog.reject)
+                watchdog.start(20000)
+                QTimer.singleShot(0, lambda: open_https_link(
+                    url, dialog, lambda ok: dialog.accept() if ok else dialog.reject()))
+                require(dialog.exec() == QDialog.DialogCode.Accepted, f"Windows 未确认打开 {url}")
+                watchdog.stop()
+                report.setdefault("browser_launches", []).append(url)
+            report["ok"] = True
+            report_path.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
+            return 0
+
         cfg = load_config(ensure_config())
         root = app_root()
         require(not cfg.identity.my_nick, "默认昵称必须为空")

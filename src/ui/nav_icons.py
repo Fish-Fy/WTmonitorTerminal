@@ -1,6 +1,6 @@
 """侧栏入口的手绘线性图标：直接用矢量路径绘制，随 DPI 缩放。"""
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QPushButton, QSizePolicy
 
 from . import theme
@@ -72,6 +72,19 @@ class NavButton(QPushButton):
         elif self.symbol == "back":
             p.drawLine(5, 12, 20, 12)
             p.drawPolyline(QPolygonF([QPointF(11, 6), QPointF(5, 12), QPointF(11, 18)]))
+        elif self.symbol == "like":
+            p.drawRoundedRect(QRectF(3, 10, 4, 10), 1, 1)
+            thumb = QPainterPath(QPointF(7, 11))
+            thumb.lineTo(11, 5)
+            thumb.cubicTo(13, 2, 16, 4, 15, 7)
+            thumb.lineTo(14, 10)
+            thumb.lineTo(19, 10)
+            thumb.quadTo(21, 10, 21, 12)
+            thumb.lineTo(20, 18)
+            thumb.quadTo(19.5, 20, 17.5, 20)
+            thumb.lineTo(9, 20)
+            thumb.lineTo(7, 19)
+            p.drawPath(thumb)
         if self.indicator:
             p.setPen(QPen(QColor(theme.PANEL), 1.5))
             p.setBrush(QColor(theme.OK))

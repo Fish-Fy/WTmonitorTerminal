@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QProgre
 from ..agent.events import FeedItem, display_verb
 from ..agent.threatwatch import NearbyDeathNotice, RampageNotice
 from ..i18n import tr
+from .scrolling_text import ScrollingLabel
 
 _STREAK_AMBER = "#f2c578"
 _NEARBY_ORANGE = "#ff9b76"
@@ -26,7 +27,7 @@ _DAMAGE_TAKEN_RED = "#ff89a4"
 class _CombatCard(QFrame):
     _VALUE_WIDTH = 64
 
-    def __init__(self, parent: QWidget):
+    def __init__(self, parent: QWidget, *, scrolling: bool = True):
         super().__init__(parent)
         self.setObjectName("combatCard")
         self.setStyleSheet("QFrame#combatCard { background: rgba(22, 33, 40, 246); "
@@ -48,8 +49,8 @@ class _CombatCard(QFrame):
         info.setSpacing(1)
         row.addLayout(info)
         self.title = self._label(13, _STREAK_AMBER, bold=True)
-        self.primary = self._label(15, "#f5f6f7", bold=True)
-        self.secondary = self._label(12, "#afbdc7")
+        self.primary = self._label(15, "#f5f6f7", bold=True, scrolling=scrolling)
+        self.secondary = self._label(12, "#afbdc7", scrolling=scrolling)
         self.detail = self._label(11, "#d1b481")
         for label in (self.title, self.primary, self.secondary, self.detail):
             info.addWidget(label)
@@ -65,8 +66,8 @@ class _CombatCard(QFrame):
         self.progress.setFixedHeight(3)
         layout.addWidget(self.progress)
 
-    def _label(self, size: int, color: str, *, bold: bool = False) -> QLabel:
-        label = QLabel(self)
+    def _label(self, size: int, color: str, *, bold: bool = False, scrolling: bool = False) -> QLabel:
+        label = ScrollingLabel(self) if scrolling else QLabel(self)
         label.setTextFormat(Qt.PlainText)
         self._style_label(label, size, color, bold=bold)
         return label
@@ -88,7 +89,8 @@ class _CombatCard(QFrame):
         text_width = min(152, max(label.fontMetrics().horizontalAdvance(text) for label, text in fields))
         for label, text in fields:
             label.setFixedWidth(text_width)
-            label.setText(label.fontMetrics().elidedText(text, Qt.ElideRight, text_width))
+            label.setText(text if isinstance(label, ScrollingLabel)
+                          else label.fontMetrics().elidedText(text, Qt.ElideRight, text_width))
             label.setVisible(bool(text))
 
         size = max(18, 36 - 4 * max(0, len(cue) - 2))
@@ -131,6 +133,7 @@ class CombatOverlay(QWidget):
         self._max_rows = max(1, int(max_rows))
         self._clock = clock or time.monotonic
         self._rows: list[_CombatCard] = []
+        self._chat_rows: list[_CombatCard] = []
         self._active_alert: NearbyDeathNotice | RampageNotice | None = None
         self._position: tuple[int, int] | None = None
 
@@ -144,6 +147,9 @@ class CombatOverlay(QWidget):
         self._rows_lay.setContentsMargins(0, 0, 0, 0)
         self._rows_lay.setSpacing(2)
         lay.addLayout(self._rows_lay)
+        self._chat_lay = QVBoxLayout()
+        self._chat_lay.setSpacing(2)
+        lay.addLayout(self._chat_lay)
         lay.addStretch(1)
 
         self._timer = QTimer(self)
@@ -191,6 +197,39 @@ class CombatOverlay(QWidget):
         self._fit_contents()
 
     # ------------------------------------------------------------------ 清理
+    def add_translation(self, message, translated: str) -> None:
+        card = _CombatCard(self, scrolling=False)
+        color = "#a9c8ff"
+        card._accent.setStyleSheet(f"background: {color}; border-radius: 1px;")
+        card._style_label(card.title, 12, color, bold=True)
+        title = message.sender + (f" · {message.channel}" if message.channel else "")
+        card.title.setText(card.title.fontMetrics().elidedText(title, Qt.ElideRight, 300))
+        for label, text in ((card.primary, translated), (card.secondary, message.text)):
+            label.setFixedWidth(300)
+            label.setWordWrap(True)
+            label.setText(text)
+        card.detail.hide()
+        card.value.hide()
+        card.setFixedWidth(335)
+        card.progress.setStyleSheet("QProgressBar { border: none; background: #32414b; }"
+                                   "QProgressBar::chunk { background: #a9c8ff; }")
+        card.summary = f"{title}\n{translated}\n{message.text}"
+        card.start(self._clock(), 12.0)
+        self._chat_lay.addWidget(card, alignment=Qt.AlignRight)
+        self._chat_rows.append(card)
+        while len(self._chat_rows) > 3:
+            self._drop(self._chat_rows.pop(0))
+        card.show()
+        self._update_timer()
+        self._fit_contents()
+
+    def clear_translations(self) -> None:
+        for card in self._chat_rows:
+            self._drop(card)
+        self._chat_rows.clear()
+        self._update_timer()
+        self._fit_contents()
+
     def hide_nearby_alert(self) -> None:
         if isinstance(self._active_alert, NearbyDeathNotice):
             self._hide_alert()
@@ -211,6 +250,7 @@ class CombatOverlay(QWidget):
     def clear(self) -> None:
         self._hide_alert()
         self.clear_rows()
+        self.clear_translations()
 
     def sweep(self) -> None:
         """清理过期卡片，并更新仍在显示的进度条。"""
@@ -223,6 +263,14 @@ class CombatOverlay(QWidget):
                 self._drop(card)
         rows_expired = len(keep) != len(self._rows)
         self._rows = keep
+        chat_keep = []
+        for card in self._chat_rows:
+            if card.update_progress(now):
+                chat_keep.append(card)
+            else:
+                self._drop(card)
+        rows_expired = rows_expired or len(chat_keep) != len(self._chat_rows)
+        self._chat_rows = chat_keep
         alert_expired = self._active_alert is not None and not self._alert_card.update_progress(now)
         if alert_expired:
             self._hide_alert()
@@ -231,12 +279,13 @@ class CombatOverlay(QWidget):
             self._fit_contents()
 
     def _update_timer(self) -> None:
-        interval = 100 if self._rows or self._active_alert is not None else 500
+        interval = 100 if self._rows or self._chat_rows or self._active_alert is not None else 500
         if self._timer.interval() != interval:
             self._timer.setInterval(interval)
 
     def _drop(self, card: _CombatCard) -> None:
         self._rows_lay.removeWidget(card)
+        self._chat_lay.removeWidget(card)
         card.hide()
         card.deleteLater()
 

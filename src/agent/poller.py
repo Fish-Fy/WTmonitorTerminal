@@ -14,6 +14,7 @@ from PySide6.QtCore import QThread, Signal
 
 from ..config import Config
 from .client import WTClient, detect_port
+from .chat_translation import parse_chat
 from .mission import extract_scene_name
 from .mapinfo import MapInfo
 from .mapobj import parse_map_objects, MapObj
@@ -126,6 +127,8 @@ class Poller(QThread):
     map_objects_changed = Signal(list)        # list[MapObj]
     map_objects_frame = Signal(list, bool)    # 对跨图投影，标记对象前后几何已复核的帧
     hud_events_changed = Signal(list)         # list[HudEvent] (增量)
+    chat_messages = Signal(int, list)
+    radio_messages = Signal(list, object)
 
     def __init__(self, cfg: Config, data_root, parent=None):
         super().__init__(parent)
@@ -137,6 +140,12 @@ class Poller(QThread):
         # 现在用 threading.Event, 由循环每 _STOP_TICK 秒自查一次。
         self._stop = threading.Event()
         self._port = detect_port(cfg.config_blk_path, cfg.port)
+        self.chat_enabled = False
+        self.chat_revision = 0
+
+    def set_chat_enabled(self, enabled: bool) -> None:
+        self.chat_enabled = bool(enabled)
+        self.chat_revision += 1
 
     def stop(self) -> None:
         """可从任意线程调用, 包括 start() 之前。"""
@@ -172,6 +181,10 @@ class Poller(QThread):
         last_dmg_id = 0
         state_failure_at = None
         offline_at = None
+        chat_cursor = 0
+        chat_seeded = False
+        chat_revision = -1
+        next_chat = 0.0
 
         async with WTClient(self.cfg.host, self._port) as client:
             period_state = 1.0 / max(self.cfg.poll.state, 1)
@@ -211,6 +224,8 @@ class Poller(QThread):
                         last_evt_id = last_dmg_id = 0
                         seen_event_ids.clear()
                         last_mission_status = ""
+                        chat_cursor = 0
+                        chat_seeded = False
                     offline_at = state_failure_at = None
                     self.connection_changed.emit(True)
                     if st:
@@ -415,6 +430,23 @@ class Poller(QThread):
 
                 if new:
                     self.hud_events_changed.emit(new)
+
+                if chat_revision != self.chat_revision:
+                    chat_revision = self.chat_revision
+                if (not self._stop.is_set() and now >= next_chat
+                        and mi_raw.get("valid") and last_mission_status in ("running", "in_progress")):
+                    next_chat = now + 1.0
+                    try:
+                        messages = parse_chat(await client.fetch_gamechat(chat_cursor))
+                        fresh = [message for message in messages if message.id > chat_cursor]
+                        chat_cursor = max(chat_cursor, max((m.id for m in messages), default=0))
+                        if chat_seeded and fresh:
+                            self.radio_messages.emit(fresh, mi)
+                            if self.chat_enabled:
+                                self.chat_messages.emit(chat_revision, fresh)
+                        chat_seeded = True
+                    except Exception:
+                        pass
 
                 upcoming = [v for v in (next_state, next_ind, next_objs, next_map, next_hud, next_mission) if v > 0]
                 sleep_for = max(0.0, min(upcoming) - time.monotonic()) if upcoming else 0.05

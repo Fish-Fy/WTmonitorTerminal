@@ -22,6 +22,29 @@ def map_geometry(info):
     return None
 
 
+def map_grid_bounds(info):
+    """Return the 8111 grid rectangle in image coordinates, with Y increasing downwards."""
+    geometry = map_geometry(info)
+    if geometry is None:
+        return None
+    x, y, width, height = geometry
+    grid_x, grid_y = info.grid_zero
+    grid_width, grid_height = info.grid_size
+    left = (grid_x - x) / width
+    top = (y - grid_y) / height
+    right = left + grid_width / width
+    bottom = top + grid_height / height
+    if not (all(map(isfinite, (left, top, right, bottom))) and left < right and top < bottom
+            and left < 1 and right > 0 and top < 1 and bottom > 0):
+        return None
+    # Keep the requested view inside the texture. Grid lines retain their own
+    # world origin, including partial cells when the view shifts at an edge.
+    view_width, view_height = min(1.0, right - left), min(1.0, bottom - top)
+    left = min(max(0.0, left), 1.0 - view_width)
+    top = min(max(0.0, top), 1.0 - view_height)
+    return left, top, left + view_width, top + view_height
+
+
 def project_points(objects, source, target):
     """Project point objects via world bounds. Both maps have downwards image Y."""
     source_bounds, target_bounds = map_geometry(source), map_geometry(target)
@@ -65,6 +88,7 @@ class LiveMaps:
         self.checked_objects = []
         self.checked_at = float("-inf")
         self.vehicle = None
+        self.ground_battle = False
 
     def set_image(self, image, scene, info):
         if not scene or info is None or not info.valid:
@@ -73,6 +97,8 @@ class LiveMaps:
                 self.current.image is image and self.current.scene == scene and self.current.info == info):
             return
         entry = LiveMap(image, scene, info)
+        if entry.kind == "ground":
+            self.ground_battle = True
         previous = self.by_kind.get(entry.kind)
         if previous and previous.scene == scene and map_geometry(previous.info) == map_geometry(info):
             entry.segments = previous.segments
@@ -94,6 +120,8 @@ class LiveMaps:
         return self.by_kind.get(mode)
 
     def observe(self, objects, checked, now):
+        if checked and not self.ground_battle:
+            self.ground_battle = any(obj.type == "respawn_base_tank" for obj in objects)
         if self.current is None:
             return
         if checked and objects:

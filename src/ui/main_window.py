@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from ..config import Config, save_game_nickname
 from ..i18n import language, map_name, normalize_language, set_language, tr
 from ..agent.poller import Poller
+from ..agent.chat_translation import ChatTranslator
 from ..agent import mapimg
 from ..agent import mapstatics
 from ..agent import task_layout
@@ -39,10 +40,14 @@ from ..agent.uiprefs import LABELS as PANEL_LABELS, UiPrefs, WINDOW_LAYOUTS
 from ..store.areas import AREA_TYPES
 from ..store.models import MARKER_TYPES, Scheme
 from ..store import markers as markers_store
+from ..updater import REPOSITORY
+from .browser_links import open_https_link
 from .collapsible import CollapsibleBox
 from .area_items import AreaItem
 from .map_view import MapView, MarkerItem
+from .submenu_aim import AimMenu
 from .roster_panel import RosterPanel
+from .scrolling_text import ScrollingLabel
 from .event_panel import EventPanel
 from .alert_panel import AlertPanel
 from .combat_overlay import CombatOverlay
@@ -57,6 +62,7 @@ log = logging.getLogger(__name__)
 # 没有实时地图对象(游戏在部署/阵亡界面时 `/map_obj.json` 返回 0 字节)时,
 # 上一帧最多再"淡显"保留这么多秒, 超过就只留缓存的占领区/出生点 —— 过期敌人图标不能当情报用。
 STALE_HOLD_SEC = 60.0
+BILIBILI_PROFILE_URL = "https://space.bilibili.com/513525002"
 
 
 class ElidedLabel(QLabel):
@@ -75,6 +81,16 @@ class ElidedLabel(QLabel):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self.set_title(self._full_text)
+
+
+class NicknameLabel(ScrollingLabel):
+    def __init__(self):
+        super().__init__(fixed_prefix=tr('我：{0}', ''))
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+
+    def set_title(self, text):
+        self.setText(text)
+        self.setToolTip(text)
 
 
 class MainWindow(FramelessWindow):
@@ -125,6 +141,10 @@ class MainWindow(FramelessWindow):
 
         # 界面偏好(右列面板显隐/折叠)。只存 6 个布尔值 —— 与"载具识别不落盘"是两码事。
         self.ui_prefs = ui_prefs
+        self._chat_status = tr("已开启，等待外语消息")
+        self._chat_translator = ChatTranslator(self)
+        self._chat_translator.translated.connect(self._on_chat_translated)
+        self._chat_translator.status_changed.connect(self._on_translation_status)
         self.panels: dict[str, CollapsibleBox] = {}
         self._portrait = False
         self._landscape_sidebar_fraction = 0.28
@@ -159,6 +179,8 @@ class MainWindow(FramelessWindow):
         self._game_scene = None
         self._game_image = None
         self._game_image_info = None
+        from ..agent.radio_alerts import RadioAlerts
+        self._radio_alerts = RadioAlerts()
         self._live_maps = LiveMaps()
         self._desktop_live_map = None
         self._display_image_scene = None      # 禁止拿上一张图的底图执行新任务缩放
@@ -186,6 +208,11 @@ class MainWindow(FramelessWindow):
         self._sync_window_layout()
 
         self.poller = Poller(cfg, self.data_root, self)
+        self.poller.set_chat_enabled(self.ui_prefs.chat_translation)
+        self.poller.chat_messages.connect(self._on_chat_messages)
+        self.poller.radio_messages.connect(self._on_radio_messages)
+        if self.ui_prefs.chat_translation:
+            self._chat_translator.start()
         # 节流: map_changed 高频, 仅在线程外用 QTimer 切换”最新图像“避免每帧重建场景
         # 这里直接连接, QGraphicsScene 更新底图 pixmap 成本可接受
         self.poller.connection_changed.connect(self._on_connection)
@@ -210,6 +237,9 @@ class MainWindow(FramelessWindow):
         self.roster_panel.clear_requested.connect(self._clear_roster)
         self.roster_panel.alive_only_changed.connect(self._on_alive_only)
         self.roster_panel.highlight_killers_changed.connect(self._on_highlight_killers)
+        self._roster_width_timer = QTimer(self, singleShot=True, interval=300)
+        self._roster_width_timer.timeout.connect(self._save_ui_prefs)
+        self.roster_panel.name_width_changed.connect(self._on_roster_name_width)
         # 威胁告警面板 ↔ 检测器/地图/音效 的接线(半径改动即生效并持久化)
         self._wire_threat_alerts()
         # 悬浮窗: show 在主窗口之后, 位置贴屏幕右缘(或 config 指定)
@@ -258,6 +288,43 @@ class MainWindow(FramelessWindow):
         self._update_badges()
         self.statusBar().showMessage(tr("游戏昵称已保存并生效"), 5000)
 
+    def _show_project_support(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("支持项目"))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(tr("愿意支持这个项目，或分享使用建议吗？")))
+        link_buttons = []
+
+        def launch_finished(opened: bool) -> None:
+            if opened:
+                dialog.accept()
+            else:
+                for button in link_buttons:
+                    button.setEnabled(True)
+                QMessageBox.warning(dialog, dialog.windowTitle(), tr("无法打开系统默认浏览器。"))
+
+        def open_link(url: str) -> None:
+            for button in link_buttons:
+                button.setEnabled(False)
+            open_https_link(url, dialog, launch_finished)
+
+        for label, url in (
+            ("GitHub · 点 Star 或提 Issue", f"https://github.com/{REPOSITORY}"),
+            ("B 站 · 关注或私信 UP 主", BILIBILI_PROFILE_URL),
+        ):
+            button = QPushButton(tr(label), dialog)
+            button.setAutoDefault(False)
+            link_buttons.append(button)
+            button.clicked.connect(lambda checked=False, target=url: open_link(target))
+            layout.addWidget(button)
+
+        buttons = QDialogButtonBox(dialog)
+        close = buttons.addButton(tr("关闭"), QDialogButtonBox.ButtonRole.RejectRole)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        close.setFocus()
+        dialog.exec()
+
     # ---------------- UI build ----------------
     def _build_ui(self):
         central = QWidget()
@@ -291,10 +358,15 @@ class MainWindow(FramelessWindow):
         heading.addWidget(self.context_badge)
         context_layout.addLayout(heading)
         identity_row = QHBoxLayout()
-        self.nickname_label = ElidedLabel()
+        self.nickname_label = NicknameLabel()
         self.nickname_label.setObjectName("nicknameLabel")
         self.nickname_label.set_title(tr('我：{0}', self.cfg.identity.my_nick) if self.cfg.identity.my_nick else tr("未设置游戏昵称"))
         identity_row.addWidget(self.nickname_label, 1)
+        self.support_button = NavButton("like", tr("点赞与反馈"))
+        self.support_button.setCheckable(False)
+        self.support_button.setFixedSize(28, 28)
+        self.support_button.clicked.connect(self._show_project_support)
+        identity_row.addWidget(self.support_button)
         self.nickname_button = QPushButton(tr("修改昵称") if self.cfg.identity.my_nick else tr("设置昵称"))
         self.nickname_button.setToolTip(tr("设置自己的游戏昵称，用于本局敌友识别"))
         self.nickname_button.clicked.connect(self.edit_game_nickname)
@@ -559,6 +631,7 @@ class MainWindow(FramelessWindow):
         self.map_view.overlay_items_changed.connect(self._on_overlay_items)
         self.map_view.display_settings_changed.connect(self._refresh_sidebar_settings)
         self.map_view.display_settings_changed.connect(self._refresh_context)
+        self.map_view.fixed_crop_changed.connect(self._save_fixed_crop)
         for key, box in self.panels.items():
             box.toggled.connect(lambda collapsed, k=key: self._on_box_toggled(k, collapsed))
 
@@ -604,6 +677,11 @@ class MainWindow(FramelessWindow):
         self.ui_prefs.activity_fill = self.map_view.activity_fill
         self._save_ui_prefs()
 
+    def _save_fixed_crop(self, enabled: bool) -> None:
+        if self.ui_prefs.fixed_crop != enabled:
+            self.ui_prefs.fixed_crop = enabled
+            self._save_ui_prefs()
+
     def set_activity_edge_pan(self, enabled: bool) -> None:
         self.ui_prefs.activity_edge_pan = bool(enabled)
         self.map_view.set_activity_edge_pan(self.ui_prefs.activity_edge_pan)
@@ -632,6 +710,43 @@ class MainWindow(FramelessWindow):
             self._combat_overlay.clear_rows()
         self._save_ui_prefs()
 
+    def set_chat_translation(self, enabled: bool) -> None:
+        self.ui_prefs.chat_translation = bool(enabled)
+        self._chat_translator.reset()
+        self.poller.set_chat_enabled(enabled)
+        if enabled and not self._chat_translator.isRunning():
+            self._chat_translator.start()
+        if self._combat_overlay is not None:
+            self._combat_overlay.clear_translations()
+        self._chat_status = tr("已开启，等待外语消息") if enabled else tr("已关闭")
+        self._save_ui_prefs()
+        self._refresh_sidebar_settings()
+
+    def _on_chat_messages(self, revision: int, messages: list) -> None:
+        if (not self.ui_prefs.chat_translation or revision != self.poller.chat_revision
+                or self.battle.hud_closed):
+            return
+        for message in messages:
+            if normalize_key(message.sender) != normalize_key(self.cfg.identity.my_nick):
+                self._chat_translator.submit(message)
+
+    def _on_radio_messages(self, messages, info):
+        if not self.battle.hud_closed:
+            self._radio_alerts.receive(messages, info, self._clock())
+            self.map_view.viewport().update()
+
+    def _on_chat_translated(self, generation: int, message, translated: str) -> None:
+        if (self.ui_prefs.chat_translation and generation == self._chat_translator.generation
+                and not self.battle.hud_closed and self._combat_overlay is not None):
+            self._combat_overlay.add_translation(message, translated)
+
+    def _on_translation_status(self, generation: int, status: str, provider: str) -> None:
+        if generation == self._chat_translator.generation and self.ui_prefs.chat_translation:
+            from ..agent.translation_services import PROVIDERS
+            label = tr(PROVIDERS[provider][0]) if provider in PROVIDERS else ""
+            self._chat_status = tr(status, label)
+            self._refresh_sidebar_settings()
+
     def _threat_alert(self, alert: NearbyDeathNotice | RampageNotice) -> None:
         """威胁告警落地: 状态栏文字 + 自定义音效(可空) + 悬浮窗横幅(游戏里看得见)。"""
         msg = alert.message
@@ -652,6 +767,7 @@ class MainWindow(FramelessWindow):
         self._sync_workspace_panels()
         self.roster_panel.set_alive_only(self.ui_prefs.alive_only)
         self.roster_panel.set_highlight_killers(self.ui_prefs.highlight_killers)
+        self.roster_panel.set_name_width(self.ui_prefs.roster_name_width)
         self.map_view.settings.guard_circle = self.ui_prefs.guard_circle
         self.map_view.settings.teammate_trails = self.ui_prefs.teammate_trails
         self.map_view.settings.teammate_deaths = self.ui_prefs.teammate_deaths
@@ -659,6 +775,7 @@ class MainWindow(FramelessWindow):
         self.map_view.set_activity_fill(self.ui_prefs.activity_fill)
         self.map_view.set_activity_edge_pan(self.ui_prefs.activity_edge_pan)
         self.map_view.set_follow_zoom(self.ui_prefs.follow_zoom)
+        self.map_view.set_fixed_crop(self.ui_prefs.fixed_crop)
         self.map_view.overlay.set_aircraft_tilt(self.ui_prefs.attitude_aircraft_tilt)
         self._apply_overlay_items()                      # 恢复叠加显示开关(并按载体类型取舍)
         self._sync_right_visibility()
@@ -672,6 +789,11 @@ class MainWindow(FramelessWindow):
     def _on_highlight_killers(self, value: bool) -> None:
         self.ui_prefs.highlight_killers = bool(value)
         self._save_ui_prefs()
+
+    def _on_roster_name_width(self, width: int) -> None:
+        if 24 <= width <= 4096 and self.ui_prefs.roster_name_width != width:
+            self.ui_prefs.roster_name_width = width
+            self._roster_width_timer.start()
 
     def _on_battle_state(self, in_battle: bool) -> None:
         """`map_info.valid` 翻转 -> 离开战场(回大厅)或进入新的一局, 清识别池。
@@ -757,6 +879,8 @@ class MainWindow(FramelessWindow):
             hint = tr("连线中")
         elif self._map_locked:
             hint = tr("离线编辑")
+        elif mv.fixed_crop:
+            hint = tr("固定裁切" if mv.fixed_crop_active() else "固定裁切 · 等待网格数据")
         elif mv.settings.follow_player:
             hint = tr("跟随玩家")
         elif mv.activity_fit_enabled():
@@ -937,11 +1061,11 @@ class MainWindow(FramelessWindow):
         self._show_game_scene(scene)
         if not self._map_locked:
             self.map_view.set_air_map_active(False)
-            self._load_desktop_image(img)
+            self._load_desktop_image(img, self._game_image_info)
 
-    def _load_desktop_image(self, img):
+    def _load_desktop_image(self, img, info=None):
         self.map_view.set_scene_name(self._scene)
-        self.map_view.load_image(img, new_scene=self._display_image_scene != self._scene)
+        self.map_view.load_image(img, new_scene=self._display_image_scene != self._scene, map_info=info)
         self._display_image_scene = self._scene
         self._try_activity_fit()              # 对象可能比底图先到，不能只在对象回调里尝试
         self._refresh_context()
@@ -977,7 +1101,7 @@ class MainWindow(FramelessWindow):
                 return None
             self._desktop_live_map = target
             self.map_view.set_air_map_active(target.kind == "air")
-            self._load_desktop_image(target.image)
+            self._load_desktop_image(target.image, target.info)
             if switched:
                 self.map_view.restore_player_trail(target.player_trails.get("desktop"))
         return target
@@ -998,7 +1122,7 @@ class MainWindow(FramelessWindow):
             self._show_game_scene(scene)
             if not self._map_locked:
                 self.map_view.set_air_map_active(False)
-                self._load_desktop_image(image)
+                self._load_desktop_image(image, self._game_image_info)
                 self._render_game_objects(self._game_objects if fresh else [])
 
     def _try_activity_fit(self) -> None:
@@ -1010,6 +1134,16 @@ class MainWindow(FramelessWindow):
 
     def _on_map_info(self, mi: MapInfo):
         self._map_info = mi
+        if mi.valid and mi.hud_type == 1:
+            self._live_maps.ground_battle = True
+        current = self._live_maps.current
+        if (mi.valid and current is not None and mi.hud_type == current.info.hud_type
+                and mi.map_generation == current.info.map_generation
+                and map_geometry(mi) == map_geometry(current.info)):
+            current.info = mi
+            self._game_image_info = mi
+            if not self._map_locked and current is self._desktop_live_map:
+                self.map_view.set_map_info(mi)
         if mi.valid:
             mm = mi.map_min; mM = mi.map_max
             gs = mi.grid_steps
@@ -1057,7 +1191,7 @@ class MainWindow(FramelessWindow):
             return
         if objs:
             self._cache_display_scene = None
-            self.map_view.set_map_objects(objs)
+            self.map_view.set_map_objects(objs, ground_battle=self._live_maps.ground_battle)
             self.map_view.resolve_teammate_deaths(self.roster.side_of, self._clock())
             if remember:
                 self._remember_map_kind(objs)
@@ -1343,6 +1477,9 @@ class MainWindow(FramelessWindow):
             self._update_badges()
 
     def _fresh_roster(self) -> None:
+        translator = getattr(self, "_chat_translator", None)
+        if translator is not None:
+            translator.reset()
         if self._combat_overlay is not None:
             self._combat_overlay.clear()
         mirror = getattr(self, "phone_mirror", None)
@@ -1415,6 +1552,7 @@ class MainWindow(FramelessWindow):
         self._display_image_scene = None
         self._cache_display_scene = None
         self.map_view.set_scene_name(scene)
+        self.map_view.clear_map_grid()
         # 换图: 清空轨迹与事件标记(视为全新对局/重连)
         self.map_view.on_reconnect()
         self._nearby.reset()
@@ -1521,6 +1659,7 @@ class MainWindow(FramelessWindow):
     def open_map_library(self) -> None:
         """在右侧栏进入地图库编辑状态，不再弹独立窗口。"""
         self._map_locked = True
+        self.map_view.clear_map_grid()
         self._set_planning_view(True)
         self.sidebar_pages["library"].editor.select_displayed_task()
         self._refresh_scheme_list()
@@ -1568,12 +1707,14 @@ class MainWindow(FramelessWindow):
         if not self._map_locked:
             return
         layouts = mapimg.read_meta(self.data_root, self._scene).get("public_layouts", [])
+        self.map_view.set_task_crop(None)
         if not 0 <= index < len(layouts):
             self.map_view.clear_objects()
             self._set_task_scope(None)
             return
         from ..agent.mapobj import parse_map_objects
         layout = layouts[index]
+        self.map_view.set_task_crop(layout.get("crop_bounds"))
         self._set_task_scope(task_layout.prepare(layouts)[index])
         self.map_view.clear_objects()
         objects = parse_map_objects(layout.get("objects", []))
@@ -1641,6 +1782,7 @@ class MainWindow(FramelessWindow):
 
     def _on_new_battle(self, reason: str = "") -> None:
         """统一重置本局状态，并记录清空原因。"""
+        self._radio_alerts.clear()
         if self.battle.hud_closed:
             self._awaiting_battle_map = True
             self._keep_active_plan()
@@ -1662,6 +1804,7 @@ class MainWindow(FramelessWindow):
         self._last_live_at = -1e9
         self._cache_display_scene = None
         if not self._map_locked:
+            self.map_view.clear_map_grid()
             self.map_view.on_reconnect()           # 轨迹、死亡环及旧单位不能跨局
             if self.ui_prefs.desktop_map_mode != "follow":
                 self._show_preferred_map()
@@ -1959,12 +2102,11 @@ class MainWindow(FramelessWindow):
         return items.get(entry.data(Qt.ItemDataRole.UserRole))
 
     def _area_list_menu(self, pos):
-        from PySide6.QtWidgets import QMenu
         entry = self.marker_list.itemAt(pos)
         item = self._scheme_entry_item(entry)
         if isinstance(item, AreaItem) and not self.map_view._area_editor:
             self.marker_list.setCurrentItem(entry)
-            menu = QMenu(self.marker_list)
+            menu = AimMenu(self.marker_list)
             self.map_view.add_area_actions(menu, item.area)
             menu.exec(self.marker_list.viewport().mapToGlobal(pos))
             menu.deleteLater()
@@ -2227,6 +2369,9 @@ class MainWindow(FramelessWindow):
             e.ignore()
             QTimer.singleShot(400, self.close)
             return
+        if self._roster_width_timer.isActive():
+            self._roster_width_timer.stop()
+            self._save_ui_prefs()
         self._startup_library_timer.stop()
         self._library_timer.stop()
         self._library_cancel.set()
@@ -2234,6 +2379,11 @@ class MainWindow(FramelessWindow):
         self.phone_mirror.stop()
         self._roster_timer.stop()
         self.poller.stop()
+        self._chat_translator.stop()
+        if not self._chat_translator.wait(100):
+            e.ignore()
+            QTimer.singleShot(250, self.close)
+            return
         if not self.poller.wait(3000):
             e.ignore()                         # 请求尚在结束时不销毁仍工作的 QThread
             QTimer.singleShot(250, self.close)

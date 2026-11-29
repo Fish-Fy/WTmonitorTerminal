@@ -153,6 +153,10 @@ QComboBox QAbstractItemView {{
     selection-color: {ACCENT};
 }}
 QCheckBox {{ spacing: 6px; }}
+QCheckBox::indicator:unchecked, QTreeView::indicator:unchecked,
+QListView::indicator:unchecked, QMenu::indicator:unchecked {{
+    border: 1px solid {BORDER};
+}}
 /* 菜单(地图右键) */
 QMenu {{
     background: {PANEL};
@@ -164,16 +168,18 @@ QMenu::item {{ padding: 4px 24px 4px 16px; border-radius: 3px; }}
 QMenu::item:selected {{ background: {RAISED}; color: {ACCENT}; }}
 QMenu::separator {{ height: 1px; background: {BORDER}; margin: 4px 2px; }}
 /* 滚动条: 窄、暗、不抢戏 */
-QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
+QScrollBar:vertical {{ background: {PANEL}; width: 10px; margin: 2px; }}
 QScrollBar::handle:vertical {{
     background: {BORDER}; border-radius: 4px; min-height: 30px;
 }}
 QScrollBar::handle:vertical:hover {{ background: {DIM}; }}
-QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
+QScrollBar:horizontal {{ background: {PANEL}; height: 10px; margin: 2px; }}
 QScrollBar::handle:horizontal {{
     background: {BORDER}; border-radius: 4px; min-width: 30px;
 }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+QAbstractScrollArea::corner {{ background: {PANEL}; border: none; }}
 /* 状态栏/分割条 */
 QStatusBar {{ background: {BG}; color: {DIM}; border-top: 1px solid {BORDER}; }}
 QSplitter::handle {{ background: {BG}; }}

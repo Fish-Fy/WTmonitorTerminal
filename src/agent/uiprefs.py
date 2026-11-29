@@ -65,6 +65,7 @@ class UiPrefs:
     teammate_heading: bool = False
     activity_fill: float = DEFAULT_ACTIVITY_FILL
     activity_edge_pan: bool = True
+    fixed_crop: bool = False
     follow_zoom: float = DEFAULT_FOLLOW_ZOOM
     # 叠加显示开关(姿态仪/仪表…): None = 没动过(用 config.yaml→attitude.show), 存的是"开着的项"
     overlay_items: list[str] | None = None
@@ -76,10 +77,12 @@ class UiPrefs:
     rampage_alerts: bool = True
     combat_overlay_rows: bool = True
     nearby_death_popup: bool = True
+    chat_translation: bool = False
     show_ticket_eta: bool = True
     window_layout: str = "auto"
     desktop_map_mode: str = "follow"
     phone_map_mode: str = "follow"
+    roster_name_width: int = 150
 
     @classmethod
     def defaults(cls) -> "UiPrefs":
@@ -144,12 +147,14 @@ class UiPrefs:
             "window_layout": self.window_layout,
             "desktop_map_mode": self.desktop_map_mode,
             "phone_map_mode": self.phone_map_mode,
+            "roster_name_width": self.roster_name_width,
             "alive_only": bool(self.alive_only),
             "attitude_aircraft_tilt": bool(self.attitude_aircraft_tilt),
             "highlight_killers": bool(self.highlight_killers),
             "rampage_alerts": self.rampage_alerts,
             "combat_overlay_rows": self.combat_overlay_rows,
             "nearby_death_popup": self.nearby_death_popup,
+            "chat_translation": self.chat_translation,
             "show_ticket_eta": self.show_ticket_eta,
             "guard_radius": self.guard_radius,
             "guard_circle": self.guard_circle,
@@ -158,6 +163,7 @@ class UiPrefs:
             "teammate_heading": self.teammate_heading,
             "activity_fill": self.activity_fill,
             "activity_edge_pan": self.activity_edge_pan,
+            "fixed_crop": self.fixed_crop,
             "follow_zoom": self.follow_zoom,
             "overlay_items": (None if self.overlay_items is None else list(self.overlay_items)),
             "overlay_items_ground": (None if self.overlay_items_ground is None
@@ -172,6 +178,9 @@ class UiPrefs:
             return p
         flags = raw.get("_flags")
         if isinstance(flags, dict):
+            name_width = flags.get("roster_name_width")
+            if type(name_width) is int and 24 <= name_width <= 4096:
+                p.roster_name_width = name_width
             p.language = normalize_language(flags.get("language", DEFAULT_LANGUAGE))
             layout = flags.get("window_layout")
             if isinstance(layout, str) and layout in WINDOW_LAYOUTS:
@@ -186,6 +195,7 @@ class UiPrefs:
             p.rampage_alerts = _bool(flags.get("rampage_alerts"), p.rampage_alerts)
             p.combat_overlay_rows = _bool(flags.get("combat_overlay_rows"), p.combat_overlay_rows)
             p.nearby_death_popup = _bool(flags.get("nearby_death_popup"), p.nearby_death_popup)
+            p.chat_translation = _bool(flags.get("chat_translation"), p.chat_translation)
             p.show_ticket_eta = _bool(flags.get("show_ticket_eta"), p.show_ticket_eta)
             p.guard_circle = _bool(flags.get("guard_circle"), p.guard_circle)
             p.teammate_trails = _bool(flags.get("teammate_trails"), p.teammate_trails)
@@ -193,6 +203,7 @@ class UiPrefs:
             p.teammate_heading = _bool(flags.get("teammate_heading"), p.teammate_heading)
             p.activity_fill = _number_in_range(flags.get("activity_fill"), ACTIVITY_FILL_RANGE, p.activity_fill)
             p.activity_edge_pan = _bool(flags.get("activity_edge_pan"), p.activity_edge_pan)
+            p.fixed_crop = _bool(flags.get("fixed_crop"), p.fixed_crop)
             p.follow_zoom = _number_in_range(flags.get("follow_zoom"), FOLLOW_ZOOM_RANGE, p.follow_zoom)
             gr = flags.get("guard_radius")
             if isinstance(gr, (int, float)) and not isinstance(gr, bool):

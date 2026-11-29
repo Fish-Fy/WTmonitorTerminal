@@ -11,10 +11,11 @@
 """
 from __future__ import annotations
 
+import time
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QPalette
+from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtGui import QBrush, QColor, QPalette, QRegion
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTreeWidget, QTreeWidgetItem,
     QLineEdit, QHeaderView, QCheckBox, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
@@ -22,53 +23,88 @@ from PySide6.QtWidgets import (
 
 from ..i18n import tr
 from ..agent.mapobj import TEAM_COLORS
-from ..agent.roster import STATUS_LABELS, STATUS_ORDER, TEAM_LABELS, short_name
+from ..agent.roster import STATUS_LABELS, STATUS_ORDER, TEAM_LABELS
 from . import theme
+from .scrolling_text import FRAME_MS, draw_scrolling_text
 
 _UNKNOWN = "unknown"
 _SELF_NAME_COLOR = "#b8860b"
 # 不在场上的人整体压暗, 让"还活着的"一眼能扫出来; 重生中比离场亮一档(他还会回来)
 _DIM = {"killed": "#b0a08a", "left": "#7d6f96", "unknown": "#b0b0b5"}
 _STATUS_ROLE = Qt.ItemDataRole.UserRole + 1
+_SCROLL_ROLE = Qt.ItemDataRole.UserRole + 2
 _KILLER_COLOR = "#ffbe55"
 _KILLER_BACKGROUND = "#473321"
 
 
-class StatusDelegate(QStyledItemDelegate):
-    """统一绘制状态色，保留 Qt 的选中背景。"""
+class RosterDelegate(QStyledItemDelegate):
+    """保留 Qt 的选中背景和状态色，只重绘正在滚动的单元格。"""
+
+    def __init__(self, tree):
+        super().__init__(tree)
+        self._viewport = tree.viewport()
+        self._dirty = QRegion()
+        self._timer = QTimer(self, singleShot=True, interval=FRAME_MS)
+        self._timer.timeout.connect(self._repaint_scrolling_cells)
+
+    def _repaint_scrolling_cells(self):
+        self._viewport.update(self._dirty)
+        self._dirty = QRegion()
 
     def paint(self, painter, option, index):
         colored = index.data(_STATUS_ROLE)
-        if colored is None:
+        scrolling = index.data(_SCROLL_ROLE)
+        if colored is None and scrolling is None:
             super().paint(painter, option, index)
             return
         opt = QStyleOptionViewItem(option)
         self.initStyleOption(opt, index)
-        color, label, status_text = colored
-        detail = opt.text[:-len(status_text)]
         style = opt.widget.style()
         area = style.subElementRect(QStyle.SubElement.SE_ItemViewItemText, opt, opt.widget)
-        opt.text = ""
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
         area.adjust(3, 0, -3, 0)
         fm = opt.fontMetrics
-        # 空间不足时先缩短载具摘要，尽量保留完整状态和时间。
+        text, started, prefix = scrolling if scrolling else ("", 0, "")
+        width = fm.horizontalAdvance(text)
+        if colored is None and width <= area.width():
+            super().paint(painter, option, index)
+            return
+        opt.text = ""
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        if area.isEmpty():
+            return
+        color, label, status_text = colored if colored else (None, "", "")
+        if fm.horizontalAdvance(status_text) > area.width():
+            status_text = fm.elidedText(label, Qt.TextElideMode.ElideRight, area.width())
+        # 横屏组合列只移动载具名，给击杀数、分隔符和状态留出固定空间。
+        suffix = "·" if prefix else ""
         status_space = fm.horizontalAdvance(status_text)
-        if status_space > area.width():
-            status_text = fm.elidedText(label, Qt.TextElideMode.ElideRight, max(0, area.width()))
-            status_space = fm.horizontalAdvance(status_text)
-        detail = fm.elidedText(detail, Qt.TextElideMode.ElideRight, max(0, area.width() - status_space))
+        prefix = fm.elidedText(prefix, Qt.TextElideMode.ElideRight, area.width() - status_space)
+        prefix_width = fm.horizontalAdvance(prefix)
+        if prefix_width + fm.horizontalAdvance(suffix) + status_space >= area.width():
+            suffix = ""
+        vehicle_space = area.width() - prefix_width - fm.horizontalAdvance(suffix) - status_space
+        text_space = min(width, max(0, vehicle_space))
         painter.save()
-        painter.setClipRect(area)
+        painter.setClipRect(area, Qt.ClipOperation.IntersectClip)
         painter.setFont(opt.font)
         text_color = opt.palette.color(QPalette.ColorRole.Text)
         if opt.state & QStyle.StateFlag.State_Selected:
             text_color = QColor(theme.ACCENT)
         painter.setPen(text_color)
-        painter.drawText(area, Qt.AlignmentFlag.AlignVCenter, detail)
-        area.setLeft(area.left() + fm.horizontalAdvance(detail))
-        painter.setPen(QColor(color))
-        painter.drawText(area, Qt.AlignmentFlag.AlignVCenter, status_text)
+        if prefix:
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter, prefix)
+            area.setLeft(area.left() + prefix_width)
+        if draw_scrolling_text(painter, area.adjusted(0, 0, text_space - area.width(), 0), text, width, started):
+            self._dirty += option.rect
+            if not self._timer.isActive():
+                self._timer.start()
+        area.setLeft(area.left() + text_space)
+        if suffix:
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter, suffix)
+            area.setLeft(area.left() + fm.horizontalAdvance(suffix))
+        if color:
+            painter.setPen(QColor(color))
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter, status_text)
         painter.restore()
 
 
@@ -77,6 +113,7 @@ class RosterPanel(QWidget):
     export_requested = Signal()
     alive_only_changed = Signal(bool)        # 主窗口据此把偏好写进 ui_state.json
     highlight_killers_changed = Signal(bool)
+    name_width_changed = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -87,6 +124,7 @@ class RosterPanel(QWidget):
         self._hidden_left = 0
         self._portrait = False
         self._split_teams = False
+        self._scroll_starts: dict[tuple[str, str], float] = {}
 
         v = self._layout = QVBoxLayout(self)
         v.setContentsMargins(4, 4, 4, 4)
@@ -125,8 +163,7 @@ class RosterPanel(QWidget):
         self.tree.setColumnCount(2)
         self.tree.setHeaderLabels([tr("昵称"), tr("击杀 · 载具 · 状态")])
         self.tree.header().setStretchLastSection(False)   # 默认 True 会把两列平均分掉, 固定宽度失效
-        # 名字列: short_name 统一截到 24 个字符(**含战队前缀**) ⇒ 固定 150px 放得下,
-        # 想更宽也能拖(Interactive); 余下宽度全给第二列(用户: "多留些空间显示载具名称")。
+        # 名字列可拖动，余下宽度给第二列。
         self.tree.header().setSectionResizeMode(0, QHeaderView.Interactive)
         self.tree.setColumnWidth(0, 150)
         self.tree.header().setSectionResizeMode(1, QHeaderView.Stretch)
@@ -134,7 +171,8 @@ class RosterPanel(QWidget):
         self.tree.setUniformRowHeights(True)
         self.tree.setIndentation(4)      # 子项缩进收窄(用户: 中间留空少一些)
         self.tree.itemClicked.connect(self._on_item_clicked)   # 点名字即展开该玩家的载具
-        self.tree.setItemDelegateForColumn(1, StatusDelegate(self.tree))
+        self.tree.setItemDelegate(RosterDelegate(self.tree))
+        self.tree.header().sectionResized.connect(self._on_column_resized)
         v.addWidget(self.tree, 1)
 
         self._teams = QWidget()
@@ -155,7 +193,7 @@ class RosterPanel(QWidget):
             team_tree.setIndentation(4)
             team_tree.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             team_tree.itemClicked.connect(self._on_item_clicked)
-            team_tree.setItemDelegateForColumn(3, StatusDelegate(team_tree))
+            team_tree.setItemDelegate(RosterDelegate(team_tree))
             header = team_tree.header()
             header.setStretchLastSection(False)
             header.setMinimumSectionSize(24)
@@ -186,6 +224,13 @@ class RosterPanel(QWidget):
         self._filter_empty = False
 
     # ------------------------------------------------------------------ public
+    def set_name_width(self, width: int) -> None:
+        self.tree.setColumnWidth(0, width)
+
+    def _on_column_resized(self, column: int, _old: int, width: int) -> None:
+        if column == 0:
+            self.name_width_changed.emit(width)
+
     def set_portrait(self, active: bool) -> None:
         if self._portrait != active:
             self._portrait = active
@@ -210,6 +255,8 @@ class RosterPanel(QWidget):
             self._refresh()
 
     def set_roster(self, roster, my_nick: str = "") -> None:
+        if roster is not self._roster:
+            self._scroll_starts.clear()
         self._roster = roster
         self._my_nick = (my_nick or "").strip()
         if self._my_nick:
@@ -291,6 +338,11 @@ class RosterPanel(QWidget):
             return False
         return True
 
+    def _scroll_text(self, item, column: int, player: str, text: str, prefix: str = "") -> None:
+        # 名单因击杀等变化重建时，已显示的名字沿用原来的滚动时间。
+        started = self._scroll_starts.setdefault((player, text), time.monotonic())
+        item.setData(column, _SCROLL_ROLE, (text, started, prefix))
+
     def _row(self, r, display: str, side: str, *, separate: bool = False) -> QTreeWidgetItem:
         """默认列: 昵称 | 击杀数 · 当前载具 · 状态。
 
@@ -307,16 +359,18 @@ class RosterPanel(QWidget):
         if st.get("status_time"):
             t = float(st["status_time"])
             status_text += f" {int(t // 60):02d}:{int(t % 60):02d}"
-        # 名字列截到 8 个字符(战队前缀不计), 分隔符也去空格 —— 省下的宽度全给载具名
-        nick = short_name(display)
         color = theme.ROSTER_STATUS_COLORS.get(status, theme.DIM)
         if separate:
-            item = QTreeWidgetItem([nick, veh, str(count), status_text])
+            item = QTreeWidgetItem([display, veh, str(count), status_text])
             item.setTextAlignment(2, Qt.AlignmentFlag.AlignCenter)
             status_column = 3
+            self._scroll_text(item, 1, display, veh)
         else:
-            item = QTreeWidgetItem([nick, "·".join((tr('击杀 {0}', count), veh, status_text))])
+            kills = tr('击杀 {0}', count)
+            item = QTreeWidgetItem([display, "·".join((kills, veh, status_text))])
             status_column = 1
+            self._scroll_text(item, 1, display, veh, kills + "·")
+        self._scroll_text(item, 0, display, display)
         item.setData(status_column, _STATUS_ROLE, (color, status_label, status_text))
         if separate:
             item.setForeground(status_column, _color(color))
@@ -326,6 +380,7 @@ class RosterPanel(QWidget):
         for vehicle, n in detail:
             child = QTreeWidgetItem(["", vehicle, str(n)]) if separate else QTreeWidgetItem(
                 [vehicle, tr('击杀 {0}', n)])
+            self._scroll_text(child, 1 if separate else 0, display, vehicle)
             if separate:
                 child.setTextAlignment(2, Qt.AlignmentFlag.AlignCenter)
             for col in range(child.columnCount()):
