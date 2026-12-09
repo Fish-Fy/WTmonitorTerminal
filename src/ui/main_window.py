@@ -39,7 +39,7 @@ from ..agent.killcorr import KillCorrelator
 from ..agent.threatwatch import NearbyDeathNotice, NearbyDeathWatch, RampageNotice, RampageWatch
 from ..agent.events import build_feed
 from ..agent.alerts import AlertEngine
-from ..agent.telemetry import parse_state
+from ..agent.telemetry import AttitudeEstimator, parse_state
 from ..agent.uiprefs import HEATMAP_CONTROLS, HEATMAP_SWITCHES, LABELS as PANEL_LABELS, UiPrefs, WINDOW_LAYOUTS
 from ..store.areas import AREA_TYPES
 from ..store.models import MARKER_TYPES, Scheme
@@ -58,7 +58,7 @@ from .alert_panel import AlertPanel
 from .combat_overlay import CombatOverlay
 from .sfx import Sfx
 from .window_chrome import FramelessWindow
-from .nav_icons import NavButton
+from .nav_icons import NavButton, RefreshButton
 from .task_filter import mission_name, task_choice_name, task_mode_combo
 
 
@@ -68,6 +68,10 @@ log = logging.getLogger(__name__)
 # 上一帧最多再"淡显"保留这么多秒, 超过就只留缓存的占领区/出生点 —— 过期敌人图标不能当情报用。
 STALE_HOLD_SEC = 60.0
 BILIBILI_PROFILE_URL = "https://space.bilibili.com/513525002"
+# 手动"刷新重连"时等旧轮询线程退出的上限(秒): 请求自带超时, 通常 <1 秒就停了。
+_RECONNECT_WAIT = 5.0
+# 刷新时转子至少转这么久: 线程本身 100ms 内就退完, 一闪而过等于没有反馈。
+_RECONNECT_MIN_BUSY = 0.5
 
 
 class ElidedLabel(QLabel):
@@ -187,6 +191,7 @@ class MainWindow(FramelessWindow):
         self._combat_overlay = CombatOverlay(ttl=oc.ttl, max_rows=oc.max_rows) if oc.enabled else None
         self.clear_log: list[str] = []          # 每次清空的原因留痕(悬案终结器)
         self._veh_kind = "unknown"            # 我在开的载体类型: air/ground/other/unknown
+        self._online = False                  # 8111 接口是否在线(刷新按钮据此点亮)
         self._map_locked = False              # 手动选图(离线规划)后锁住, 不再跟随游戏地图
         self._library_mode = False
         self._game_scene = None
@@ -221,25 +226,16 @@ class MainWindow(FramelessWindow):
         self._restore_window_geometry()
         self._sync_window_layout()
 
-        self.poller = Poller(cfg, self.data_root, self)
-        self.poller.set_chat_enabled(self.ui_prefs.chat_translation)
-        self.poller.chat_messages.connect(self._on_chat_messages)
-        self.poller.radio_messages.connect(self._on_radio_messages)
+        self._retiring_poller: Poller | None = None    # 刷新时正在退出的旧轮询线程
+        self._reconnect_deadline = 0.0
+        self._reconnect_busy_until = 0.0
+        self._reconnect_overdue = False                 # 旧线程超时未退, 已经宽限过一轮
+        self._reconnect_timer = QTimer(self)
+        self._reconnect_timer.setInterval(60)
+        self._reconnect_timer.timeout.connect(self._poll_reconnect)
         if self.ui_prefs.chat_translation:
             self._chat_translator.start()
-        # 节流: map_changed 高频, 仅在线程外用 QTimer 切换”最新图像“避免每帧重建场景
-        # 这里直接连接, QGraphicsScene 更新底图 pixmap 成本可接受
-        self.poller.connection_changed.connect(self._on_connection)
-        self.poller.state_changed.connect(self._on_state)
-        self.poller.indicators_changed.connect(self._on_indicators)
-        self.poller.map_changed.connect(self._on_map)
-        self.poller.scene_changed.connect(self._on_scene)
-        self.poller.map_info_changed.connect(self._on_map_info)
-        self.poller.map_objects_frame.connect(self._on_map_objects)
-        self.poller.hud_events_changed.connect(self._on_hud_events)
-        self.poller.battle_state_changed.connect(self._on_battle_state)
-        self.poller.mission_status_changed.connect(self._on_mission_status)
-        self.poller.start()
+        self._create_poller()
         # 先给实时地图和单位让出磁盘与 CPU，离线启动也会自动整理。
         self._startup_library_timer = QTimer(self)
         self._startup_library_timer.setSingleShot(True)
@@ -350,6 +346,13 @@ class MainWindow(FramelessWindow):
         self.split = split
 
         self.map_view = MapView(self)
+        # 无地平仪机型(F-15EX 等)：用 /state 反推姿态；真数据一到就原样放行
+        self._att_raw = None
+        self._st_sample = None
+        self._att_est = AttitudeEstimator()
+        self._att_rx = 0.0          # 最近一次 /indicators 到达（本地时钟）
+        self._st_rx = 0.0           # 最近一次 /state 到达
+        self._att_vehicle = ""      # 换机型时清掉估算历史
         self._heatmap_layer = HeatmapLayer(self.map_view)
         self._heatmap_layer.failed.connect(self._heatmap_load_status)
         split.addWidget(self.map_view)
@@ -372,6 +375,10 @@ class MainWindow(FramelessWindow):
         self.context_badge.setObjectName("contextBadge")
         heading.addWidget(self.map_title, 1)
         heading.addWidget(self.context_badge)
+        # 断开连接时点它立刻重连(重开轮询线程并重新探测 8111 端口)
+        self.reconnect_button = RefreshButton(tr("刷新重连"))
+        self.reconnect_button.clicked.connect(self.reconnect_now)
+        heading.addWidget(self.reconnect_button)
         context_layout.addLayout(heading)
         identity_row = QHBoxLayout()
         self.nickname_label = NicknameLabel()
@@ -699,6 +706,11 @@ class MainWindow(FramelessWindow):
         self.map_view.refresh_display()
         self._refresh_sidebar_settings()
 
+    def set_ccrp_turn_hint(self, on: bool) -> None:
+        self.ui_prefs.ccrp_turn_hint = bool(on)
+        self._save_ui_prefs()
+        self.map_view.set_ccrp_turn_hint(on)
+
     def set_teammate_heading(self, on: bool) -> None:
         self.map_view.settings.teammate_heading = self.ui_prefs.teammate_heading = bool(on)
         self._save_ui_prefs()
@@ -887,6 +899,7 @@ class MainWindow(FramelessWindow):
         self.roster_panel.set_highlight_killers(self.ui_prefs.highlight_killers)
         self.roster_panel.set_name_width(self.ui_prefs.roster_name_width)
         self.map_view.settings.guard_circle = self.ui_prefs.guard_circle
+        self.map_view.set_ccrp_turn_hint(self.ui_prefs.ccrp_turn_hint)
         self.map_view.settings.teammate_trails = self.ui_prefs.teammate_trails
         self.map_view.settings.teammate_deaths = self.ui_prefs.teammate_deaths
         self.map_view.settings.teammate_heading = self.ui_prefs.teammate_heading
@@ -985,6 +998,10 @@ class MainWindow(FramelessWindow):
         else:
             state, tone = tr("实时战况"), "live"
         self.context_badge.setText(state)
+        self.reconnect_button.set_hot(not self._online and not self._map_locked)
+        self.reconnect_button.set_label(
+            tr("点击重新连接战雷战术接口(localhost:8111)") if not self._online
+            else tr("刷新战况数据"))
         if self.context_badge.property("tone") != tone:
             self.context_badge.setProperty("tone", tone)
             self.context_badge.style().unpolish(self.context_badge)
@@ -1269,9 +1286,29 @@ class MainWindow(FramelessWindow):
 
         文案里通常根本没有我自己的载具（除非我参与击杀/被击落），所以本人载具得靠遥测补。
         """
-        self.map_view.set_attitude(att)
+        self._att_raw = att
+        self._att_rx = time.monotonic()
+        vehicle = getattr(att, "vehicle", "") if att is not None else ""
+        if vehicle != self._att_vehicle:      # 换机型: 估算历史(罗盘窗口)不能跨机沿用
+            self._att_vehicle = vehicle
+            self._att_est.reset()
+        self._apply_attitude()
         if self.roster.set_self_vehicle(getattr(att, "vehicle", None)):
             self._roster_dirty = True
+
+    def _apply_attitude(self) -> None:
+        """把原始姿态 + /state 一起交给估算器；有真地平仪时它是直通。
+
+        两路数据各自有到达时间：任何一路断流超过 2 s，就当作没有，
+        不许拿旧 heading 配新 state 拼出一个"看起来很实时"的假姿态。
+        """
+        now = time.monotonic()
+        att_raw = self._att_raw if now - self._att_rx <= 2.0 else None
+        st = self._st_sample if now - self._st_rx <= 2.0 else None
+        att = self._att_est.update(att_raw, st, now)
+        if att_raw is None:
+            att = None
+        self.map_view.set_attitude(att)
 
 
     def _remember_map_kind(self, objs, scene=None) -> None:
@@ -1562,7 +1599,11 @@ class MainWindow(FramelessWindow):
     def _on_state(self, st):
         if not st or not st.get("valid"):
             self._set_vehicle_kind("unknown")
-        self.map_view.set_telemetry(parse_state(st))
+        sample = parse_state(st)
+        self._st_sample = sample if sample.valid else None
+        self._st_rx = time.monotonic()
+        self.map_view.set_telemetry(sample)
+        self._apply_attitude()
         self._announce(self.alerts.on_state(st))
 
     def _announce(self, reasons) -> None:
@@ -1617,7 +1658,116 @@ class MainWindow(FramelessWindow):
             return
         self._fresh_roster()
 
+    def _create_poller(self, prev: "Poller | None" = None) -> None:
+        """建一个轮询线程并接线。启动和"刷新重连"共用这一处, 免得两边漏信号。
+
+        在线刷新时接管旧线程的 HUD/聊天游标: 旧线程已经把这批事件送过 UI 了,
+        新线程从零开始会把本局历史重播一遍(名单、击毁、提示板都会被二次消费)。
+        """
+        self.poller = Poller(self.cfg, self.data_root, self)
+        if prev is not None and self._online:
+            self.poller.adopt_cursors(prev)
+        self.poller.set_chat_enabled(self.ui_prefs.chat_translation)
+        self.poller.chat_messages.connect(self._on_chat_messages)
+        self.poller.radio_messages.connect(self._on_radio_messages)
+        # 节流: map_changed 高频, 仅在线程外用 QTimer 切换”最新图像“避免每帧重建场景
+        # 这里直接连接, QGraphicsScene 更新底图 pixmap 成本可接受
+        self.poller.connection_changed.connect(self._on_connection)
+        self.poller.state_changed.connect(self._on_state)
+        self.poller.indicators_changed.connect(self._on_indicators)
+        self.poller.map_changed.connect(self._on_map)
+        self.poller.scene_changed.connect(self._on_scene)
+        self.poller.map_info_changed.connect(self._on_map_info)
+        self.poller.map_objects_frame.connect(self._on_map_objects)
+        self.poller.hud_events_changed.connect(self._on_hud_events)
+        self.poller.battle_state_changed.connect(self._on_battle_state)
+        self.poller.mission_status_changed.connect(self._on_mission_status)
+        self.poller.start()
+
+    def reconnect_now(self) -> None:
+        """刷新: 重开轮询线程, 重新探测端口并重建连接池。
+
+        断开连接时点它等于"立刻重连", 不用等下一轮自动探活; 在线时点它是
+        "重新拉一遍数据"。重连间隔小于对局去抖窗口, 在线刷新不会清空本局识别。
+        """
+        if self._retiring_poller is not None:
+            if self._retiring_poller.isRunning():
+                self.statusBar().showMessage(tr("正在等待旧轮询线程退出…"), 2000)
+                return                              # 上一次刷新还没收尾
+            # 上一次超时放弃后旧线程可能已经自己退出了: 允许直接重试,
+            # 否则按钮会永远卡在"正在等待旧轮询线程退出"。
+            self._retiring_poller = None
+        self._reconnect_overdue = False
+        self._retiring_poller = self.poller
+        now = time.monotonic()
+        self._reconnect_deadline = now + _RECONNECT_WAIT
+        self._reconnect_busy_until = now + _RECONNECT_MIN_BUSY
+        self.poller.stop()
+        self.reconnect_button.set_busy(True)
+        if self._online:
+            self.statusBar().showMessage(tr("正在刷新战况数据…"), 2000)
+        else:
+            self.statusBar().showMessage(tr("正在重新连接战雷战术接口(localhost:8111)…"), 0)
+        self._reconnect_timer.start()
+
+    def _poll_reconnect(self) -> None:
+        """等旧线程真正退出再建新线程: QThread 被销毁时还在跑会 fast-fail。"""
+        old = self._retiring_poller
+        if old is None:
+            self._reconnect_timer.stop()
+            return
+        now = time.monotonic()
+        # 线程退得很快, 但让转子至少转满 MIN_BUSY: 一闪而过的按钮等于没有反馈
+        if now < self._reconnect_busy_until:
+            return
+        if old.isRunning():
+            if now < self._reconnect_deadline:
+                return
+            # 超时也不能并发起第二个轮询线程: 旧线程还在跑, 两者会同时往 UI 发数据,
+            # 而且新线程一接管, 旧线程的引用就丢了(closeEvent 再也等不到它)。
+            # 先宽限一轮; 仍不退就报失败并**保留** _retiring_poller, 让关闭时还能收尾。
+            if not self._reconnect_overdue:
+                self._reconnect_overdue = True
+                self._reconnect_deadline = now + _RECONNECT_WAIT
+                self.statusBar().showMessage(tr("正在等待旧轮询线程退出…"), 2000)
+                log.warning("旧轮询线程 %.1f 秒未退出, 再等一轮", _RECONNECT_WAIT)
+                return
+            self._reconnect_timer.stop()
+            self.reconnect_button.set_busy(False)
+            self.statusBar().showMessage(tr("重连失败，请重启程序"), 8000)
+            log.error("旧轮询线程超过 %.1f 秒未退出, 放弃本次刷新", _RECONNECT_WAIT * 2)
+            return
+        self._reconnect_timer.stop()
+        if not old.wait(0):
+            # 理论到不了这里; 真到了同样不能并发, 直接报失败
+            self.reconnect_button.set_busy(False)
+            self.statusBar().showMessage(tr("重连失败，请重启程序"), 8000)
+            return
+        try:
+            # 在线刷新: 接管旧线程游标, 本局历史不再重播一遍
+            # 离线刷新: 不接, 让新线程重读最近的 HUD 历史, 当作断线期间的补数据
+            self._create_poller(old if self._online else None)
+        except Exception:
+            log.exception("重开轮询线程失败")
+            self._retiring_poller = None
+            self.reconnect_button.set_busy(False)
+            self.statusBar().showMessage(tr("重连失败，请重启程序"), 5000)
+            return
+        # 旧线程已经退出并让位给新线程: 清掉标记, 否则下一次点"刷新"会被
+        # reconnect_now 开头的 `_retiring_poller is not None` 直接挡回来 —— 按钮只能用一次。
+        self._retiring_poller = None
+        self._reconnect_overdue = False
+        self.reconnect_button.set_busy(False)
+        self._refresh_context()
+        if self._online:
+            self.statusBar().showMessage(tr("战况数据已刷新"), 2000)
+        else:
+            # 端口仍不通: 别把"正在重连…"留在状态栏, 免得起新线程后看着像卡住
+            self.statusBar().showMessage(
+                tr("未连接到战雷战术接口(localhost:8111)。请在游戏设置中开启 Live 战术接口。"), 0)
+
     def _on_connection(self, online: bool) -> None:
+        was_online = bool(getattr(self, "_online", False))
         self._online = bool(online)
         self.map_view.set_online(self._online)
         if self.battle.connection(online):
@@ -1633,6 +1783,10 @@ class MainWindow(FramelessWindow):
                 self._render_game_objects([])
             self.statusBar().showMessage(
                 tr("未连接到战雷战术接口(localhost:8111)。请在游戏设置中开启 Live 战术接口。"), 0)
+        elif not was_online:
+            # 重连成功: 覆盖掉离线提示与"正在重连…"的常驻消息
+            self.statusBar().showMessage(tr("已连接战雷战术接口(localhost:8111)"), 3000)
+        self.reconnect_button.set_hot(not self._online and not self._map_locked)
 
     def _on_scene(self, scene):
         scene = mapimg.resolve_scene(self.data_root, scene)
@@ -2494,7 +2648,10 @@ class MainWindow(FramelessWindow):
         self._library_executor.shutdown(wait=False, cancel_futures=True)
         self.phone_mirror.stop()
         self._roster_timer.stop()
+        self._reconnect_timer.stop()
         self.poller.stop()
+        if self._retiring_poller is not None:
+            self._retiring_poller.stop()
         self._chat_translator.stop()
         if not self._chat_translator.wait(100):
             e.ignore()
@@ -2502,6 +2659,10 @@ class MainWindow(FramelessWindow):
             return
         if not self.poller.wait(3000):
             e.ignore()                         # 请求尚在结束时不销毁仍工作的 QThread
+            QTimer.singleShot(250, self.close)
+            return
+        if self._retiring_poller is not None and not self._retiring_poller.wait(3000):
+            e.ignore()                         # 刷新留下的旧线程同样不能带进销毁
             QTimer.singleShot(250, self.close)
             return
         if self._combat_overlay is not None:

@@ -31,7 +31,8 @@ from PySide6.QtWidgets import (
     QGraphicsScene, QGraphicsView, QGraphicsPixmapItem, QGraphicsItem,
     QGraphicsPolygonItem, QGraphicsLineItem, QGraphicsRectItem,
     QGraphicsEllipseItem, QGraphicsPathItem, QGraphicsSimpleTextItem, QInputDialog, QMessageBox,
-    QApplication, QStyle, QStyleOptionGraphicsItem, QRubberBand, QGraphicsItemGroup, QComboBox, QLabel, QPushButton, QDialog, QCheckBox,
+    QStyle, QStyleOptionGraphicsItem, QRubberBand, QGraphicsItemGroup, QComboBox, QLabel, QPushButton, QDialog, QCheckBox,
+    QApplication,
 )
 
 from ..i18n import tr
@@ -54,7 +55,8 @@ from .air_target_icons import (
     ground_symbol_kind, make_heading_ring, make_spawn_item, make_target_item, target_kind,
 )
 from .fire_control_marker import FireControlMarker, is_fire_control
-from ..agent.fire_control_guidance import COURSE_TOLERANCE_DEG, course_error, runway_approach
+from .bomb_target_marker import BombTargetMarker
+from ..agent.fire_control_guidance import course_aligned, runway_approach
 from .area_editor import AreaEditor
 from .area_items import AreaBoundaryOverlay, AreaItem
 from .scheme_path_item import SchemePathItem, visible_link_pairs
@@ -85,6 +87,10 @@ TEAMMATE_DEATH_SECONDS = 9 * 60
 NEARBY_DEATH_SECONDS = 90
 TEAMMATE_DEATH_RADIUS = 0.025  # 归一化地图距离，和当前视角无关
 SCHEME_LINK_HIT_RADIUS_PX = 12
+# 点选轰炸目标时，落点离地图轰炸点(bombing_point)这么近就吸附过去
+BOMB_POINT_SNAP_PX = 18.0
+GRAVITY_MS2 = 9.81
+FALL_TIME_CAP_S = 999.0
 
 # 对象 type -> (显示名, 形状: tri/diamond/spawn/segment)
 OBJ_TYPES: dict[str, tuple[str, str]] = {
@@ -252,11 +258,6 @@ class FixedMapGrid(QGraphicsRectItem):
         self.playable = None
         self._panned_crop = None
 
-    def _scale_label(self, metres: float) -> str:
-        if self._view is not None and self._view._aircraft_active:
-            return f"{metres / 1000:g} km"
-        return f"{metres:g} m"
-
     def set_crop_view(self, area):
         """Track the active panned crop; the calibrated frame stays untouched."""
         if area is not None:
@@ -332,6 +333,11 @@ class FixedMapGrid(QGraphicsRectItem):
         width = min(column, area.width() * .4)
         right = area.right() - min(.12 * column, .1 * area.width())
         return right - width, right
+
+    def _scale_label(self, metres: float) -> str:
+        if self._view is not None and self._view._aircraft_active:
+            return f"{metres / 1000:g} km"
+        return f"{metres:g} m"
 
     def paint_red_zone(self, painter, red_area, allowed):
         # Stripes stay phase-locked to the full calibrated frame, so panning
@@ -444,6 +450,7 @@ class MapView(QGraphicsView):
     display_settings_changed = Signal()
     fixed_crop_changed = Signal(bool)
     interaction_changed = Signal()
+    bomb_target_changed = Signal(object)   # (x, y) 归一化坐标；None = 已清除
 
     def __init__(self, win: "MainWindow", parent=None):
         super().__init__(parent)
@@ -520,18 +527,18 @@ class MapView(QGraphicsView):
         self._zone_sweep_timer.timeout.connect(self._animate_zone_sweeps)
         self._guard_item: QGraphicsEllipseItem | None = None
         self._fire_control_items: list[FireControlMarker] = []
-        self._terminal_fire_control_xy: tuple[float, float] | None = None
-        self._terminal_fire_control_press = None
-        self._fire_control_online = True
-        self._terminal_fire_control_item = FireControlMarker(terminal=True)
-        self._terminal_fire_control_item.setZValue(45.0)
-        self._scene.addItem(self._terminal_fire_control_item)
-        self._terminal_fire_control_item.hide()
         self._fire_control_guides: list[QGraphicsLineItem] = []
         self._fire_control_red = True
         self._fire_control_timer = QTimer(self)
         self._fire_control_timer.setInterval(1000)
         self._fire_control_timer.timeout.connect(self._blink_fire_control)
+        self._ccrp_turn_hint = False          # 勾选框: 在 CCRP 目标旁显示左/右偏几度
+        self._bomb_target: tuple[float, float] | None = None
+        self._bomb_attached = False          # 是否附着在地图上的轰炸点(bombing_point)
+        self._terminal_press = None       # 中键按下点(未拖动才算火控点操作)
+        self._bomb_items: list[BombTargetMarker] = []
+        self._bomb_guides: list[QGraphicsLineItem] = []
+        self._heading_cache: tuple[float, float] | None = None   # (航向, 采样时刻)
         self._player_obj: MapObj | None = None
         self._last_player_xy: tuple[float, float] | None = None
         self._flight_position: tuple[float, float] | None = None
@@ -688,12 +695,15 @@ class MapView(QGraphicsView):
 
     def set_online(self, online: bool) -> None:
         self.overlay.set_online(online)
-        self._fire_control_online = bool(online)
         if not online:
-            self._terminal_fire_control_xy = None
-            self._terminal_fire_control_press = None
             self._record_flight_position(None)
             self.clear_fire_control_guides()
+            # 断线后 TAS/高度都停在最后一帧, 倒计时会像还在走: 直接清掉时间行
+            self._clear_bomb_countdown()
+
+    def _clear_bomb_countdown(self) -> None:
+        for item in self._bomb_items:
+            item.set_time("")
 
     def _ratio_to_radius(self, ratio: float) -> float:
         """比例(占可视区边长) → 归一化半径。还没 fit 过就按整张图算。"""
@@ -850,7 +860,6 @@ class MapView(QGraphicsView):
             return
         self._radio_info = info
         self._fixed_frame = fixed_map_frame(info, self._public_level)
-        self._refresh_fire_control_guides(self._last_objs)
         if self.fixed_crop:
             if not self._layout_fixed_crop():
                 self.fit_whole_map()
@@ -866,7 +875,6 @@ class MapView(QGraphicsView):
         self._radio_info = None
         self._fixed_frame = None
         self._public_level = None
-        self._refresh_fire_control_guides(self._last_objs)
         was_cropped = self._fixed_crop_applied
         if was_cropped or self._fixed_grid.isVisible():
             self._clear_fixed_crop_layout()
@@ -993,12 +1001,6 @@ class MapView(QGraphicsView):
         if active == self._aircraft_active:
             return
         self._aircraft_active = active
-        self._fixed_grid.update()
-        self.viewport().update()
-        if not active and self._terminal_fire_control_xy is not None:
-            self._terminal_fire_control_xy = None
-            self._terminal_fire_control_press = None
-            self._refresh_fire_control_guides(self._last_objs)
         self._refresh_death_marker_visibility()
         self.display_settings_changed.emit()
 
@@ -1079,14 +1081,16 @@ class MapView(QGraphicsView):
     # ---- 缩放 ----
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.MiddleButton:
-            pos = e.position().toPoint()
-            player = self._fire_control_player(self._last_objs)
-            self._terminal_fire_control_press = pos if player is not None and player.type == "aircraft" else None
+            # 中键: 单点不动 = 设置/清除火控点; 拖动 = 平移地图(和上游一致)
+            self.setFocus(Qt.FocusReason.MouseFocusReason)
+            player = next((o for o in self._last_objs if o.is_player and not o.is_segment), None)
+            self._terminal_press = (e.position().toPoint()
+                                    if player is not None and player.type == "aircraft" else None)
             if self.fixed_crop_active():
                 e.accept()
                 return
-            self._pan_position = pos
-            if self._terminal_fire_control_press is None:
+            self._pan_position = e.position().toPoint()
+            if self._terminal_press is None:
                 self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
             e.accept()
             return
@@ -1129,12 +1133,12 @@ class MapView(QGraphicsView):
 
     def mouseMoveEvent(self, e):
         pos = e.position().toPoint()
-        pressed = self._terminal_fire_control_press
+        pressed = self._terminal_press
         if pressed is not None:
             if (pos - pressed).manhattanLength() < QApplication.startDragDistance():
                 e.accept()
                 return
-            self._terminal_fire_control_press = None
+            self._terminal_press = None       # 拖起来了 -> 当平移, 不设火控点
             if self._pan_position is not None:
                 self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
         if self._pan_position is not None:
@@ -1160,12 +1164,12 @@ class MapView(QGraphicsView):
 
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.MouseButton.MiddleButton:
-            pressed, self._terminal_fire_control_press = self._terminal_fire_control_press, None
+            pressed, self._terminal_press = self._terminal_press, None
             self._pan_position = None
             self.viewport().unsetCursor()
             pos = e.position().toPoint()
             if pressed is not None and (pos - pressed).manhattanLength() < QApplication.startDragDistance():
-                self._set_terminal_fire_control_at(pos)
+                self._set_bomb_target_at(pos)      # 点一下: 放/移/清除火控点
             e.accept()
             return
         if e.button() == Qt.MouseButton.LeftButton and self._select_origin is not None:
@@ -1244,6 +1248,9 @@ class MapView(QGraphicsView):
         if e.key() == Qt.Key.Key_Escape and self._connect_from:
             self.cancel_connect()              # Esc 取消连线
             return
+        if e.key() == Qt.Key.Key_Escape and self._bomb_target is not None:
+            self.clear_bomb_target()           # Esc 清除火控点
+            return
         if (e.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
                 and e.modifiers() == Qt.KeyboardModifier.NoModifier):
             if not e.isAutoRepeat():
@@ -1279,16 +1286,9 @@ class MapView(QGraphicsView):
         if scene != self._scene_name:
             self.cancel_area_edit()
             self.set_spawn_areas(())
-            self._terminal_fire_control_xy = None
-            self._terminal_fire_control_press = None
-            self._record_flight_position(None)
-            self.clear_fire_control_guides()
         self._scene_name = scene
 
     def load_image(self, img: QImage, *, new_scene: bool = False, map_info=None, public_level=None):
-        if new_scene:
-            self._terminal_fire_control_xy = None
-            self._terminal_fire_control_press = None
         self._radio_info = map_info
         self._public_level = public_level
         pm = QPixmap.fromImage(img)
@@ -1310,7 +1310,11 @@ class MapView(QGraphicsView):
             self._redraw_teammate_trail()
         if dimensions_changed and self._teammate_deaths:
             self._redraw_teammate_deaths()
+        if new_scene:
+            # 换图/换场景: 旧场景的归一化坐标在新底图上没有意义
+            self.clear_bomb_target()
         self._refresh_fire_control_guides(self._last_objs)
+        self._refresh_bomb_target(self._last_objs)
         self._relayout_markers()
         for item in chain(self._area_items.values(), self._spawn_area_items):
             item.layout_on_map(self._img_w, self._img_h)
@@ -1361,10 +1365,11 @@ class MapView(QGraphicsView):
         self._teammate_positions.clear()
         self._teammate_icon_losses.reset()
         self._teammate_frame_at = None
-        self._terminal_fire_control_xy = None
-        self._terminal_fire_control_press = None
         self._record_flight_position(None)
         self.clear_fire_control_guides()
+        self._bomb_target = None
+        self._terminal_press = None
+        self._clear_bomb_items()
         self._zone_sweep_timer.stop()
         self._zone_sweeps.clear()
         self._fire_control_timer.stop()
@@ -1385,6 +1390,7 @@ class MapView(QGraphicsView):
         self._objs_stale = bool(stale)
         if stale:
             self.clear_fire_control_guides()
+            self._clear_bomb_countdown()
         animate_zones = not stale and not self._public_layout and bool(self._zone_sweeps)
         for item, _, _ in self._zone_sweeps:
             item.setVisible(animate_zones)
@@ -1459,9 +1465,6 @@ class MapView(QGraphicsView):
             self.settings.teammate_heading and not stale and not public_layout and not self._aircraft_active
         )
         players = [o for o in objs if not o.is_segment and o.is_player]
-        if not stale and not public_layout and players and players[0].type != "aircraft":
-            self._terminal_fire_control_xy = None
-            self._terminal_fire_control_press = None
         if record_tracks and not stale and not public_layout:
             self._record_flight_position(players[0] if players else None)
         follow = bool(players and self.settings.follow_player and not self._area_editor and not stale)
@@ -1480,6 +1483,9 @@ class MapView(QGraphicsView):
             self._obj_items.append(self._add_air_target(o))
         for o in fire_controls:
             self._obj_items.append(self._add_fire_control(o))
+        if not fire_controls:
+            self._fire_control_timer.stop()
+            self._fire_control_red = True
         for o in units:
             ground_kind = ground_symbol_kind(o)
             show_ring = show_direction and ground_kind is not None and o.side == "friend"
@@ -1527,6 +1533,7 @@ class MapView(QGraphicsView):
         # "缓存/上一帧"的那一帧淡显, 实时帧恢复不透明
         self._set_objs_opacity(stale)
         self._refresh_fire_control_guides(objs)
+        self._refresh_bomb_target(objs)
 
     def _update_player_track(self, px: float, py: float, *, short_trail: bool):
         s = self.settings
@@ -1838,46 +1845,11 @@ class MapView(QGraphicsView):
         self._fire_control_red = not self._fire_control_red
         for item in self._fire_control_items:
             item.set_red(self._fire_control_red)
-        self._terminal_fire_control_item.set_red(self._fire_control_red)
-
-    def _sync_fire_control_timer(self) -> None:
-        if self._fire_control_items or self._terminal_fire_control_item.isVisible():
-            if not self._fire_control_timer.isActive():
-                self._fire_control_timer.start()
-        else:
-            self._fire_control_timer.stop()
-            self._fire_control_red = True
 
     def clear_fire_control_guides(self) -> None:
-        self._clear_fire_control_guides()
-        self._terminal_fire_control_item.hide()
-        self._sync_fire_control_timer()
-
-    def _clear_fire_control_guides(self) -> None:
         for item in self._fire_control_guides:
             self._scene.removeItem(item)
         self._fire_control_guides.clear()
-        for item in self._fire_control_items:
-            item.hide_readout()
-
-    def _fire_control_player(self, objs: list[MapObj]) -> MapObj | None:
-        if (self._base is None or not self._fire_control_online or self._objs_stale
-                or self._public_layout or getattr(self.win, "_map_locked", False)):
-            return None
-        return next((o for o in objs if o.is_player and o.x is not None and o.y is not None), None)
-
-    def _set_terminal_fire_control_at(self, pos) -> None:
-        player = self._fire_control_player(self._last_objs)
-        if player is None or player.type != "aircraft" or not self.viewport().rect().contains(pos):
-            return
-        point = self.mapToScene(pos)
-        x, y = point.x() / self._img_w, point.y() / self._img_h
-        if not (0 <= x <= 1 and 0 <= y <= 1):
-            return
-        item = self._terminal_fire_control_item
-        close = item.isVisible() and (self.mapFromScene(item.pos()) - pos).manhattanLength() <= 15
-        self._terminal_fire_control_xy = None if close else (x, y)
-        self._refresh_fire_control_guides(self._last_objs)
 
     def _record_flight_position(self, player: MapObj | None) -> None:
         # 只用连续实时坐标的位移，避免把机头朝向或界面重绘当成航迹。
@@ -1891,62 +1863,357 @@ class MapView(QGraphicsView):
             if math.hypot(dx, dy) > 1e-6:
                 self._flight_delta = (dx, dy)
 
-    def _refresh_fire_control_guides(self, objs: list[MapObj]) -> None:
-        self._clear_fire_control_guides()
-        terminal = self._terminal_fire_control_item
-        player = self._fire_control_player(objs)
-        terminal_xy = self._terminal_fire_control_xy
-        terminal.setVisible(player is not None and player.type == "aircraft" and terminal_xy is not None)
-        self._sync_fire_control_timer()
-        if player is None or not (self._fire_control_items or terminal.isVisible()):
+    # ---- 距离 / 转向提示 ----
+    def set_ccrp_turn_hint(self, on: bool) -> None:
+        """勾选框：在 CCRP 目标旁显示左/右偏多少度才对得上目标。"""
+        on = bool(on)
+        if on == self._ccrp_turn_hint:
             return
+        self._ccrp_turn_hint = on
+        if self._last_objs:
+            self._refresh_fire_control_guides(self._last_objs)
 
+    def ccrp_turn_hint(self) -> bool:
+        return self._ccrp_turn_hint
+
+    def _metres_per_pixel(self) -> tuple[float, float] | None:
+        """地图 1 像素等于多少米（x、y 各一个系数）。
+
+        格子不一定是正方形：x 用 grid_steps[0]、y 用 grid_steps[1] 各自换算。
+        以前两个轴都拿 grid_steps[0]/step[x]，grid_steps[1] 更大的地图上纵向距离会被低估。
+        """
+        grid = self._fixed_grid
+        info = self._radio_info
+        steps = getattr(info, "grid_steps", None)
+        if (grid is not None and steps and len(steps) >= 2
+                and steps[0] > 1e-9 and steps[1] > 1e-9
+                and grid.step[0] > 1e-9 and grid.step[1] > 1e-9):
+            return steps[0] / grid.step[0], steps[1] / grid.step[1]
+        # 备用比例必须用"底图覆盖的世界范围"除底图像素, 不能用 grid_size:
+        # grid_size 是有效战区(网格框)大小, 比底图小得多 —— 100 km 底图上 20 km 的
+        # 战区会把 10 km 间距算成 2 km。map_min/map_max 才是底图的世界范围。
+        geometry = map_geometry(info)
+        if geometry is None and info is not None and getattr(info, "valid", False):
+            # 有些地图的 map_max.y 比 map_min.y 小(屏幕 Y 轴向下), map_geometry()
+            # 要求 height > 0 会判成 None, 这里按绝对值再算一次。
+            min_x, min_y = info.map_min
+            max_x, max_y = info.map_max
+            width, height = abs(max_x - min_x), abs(max_y - min_y)
+            if width > 0 and height > 0:
+                geometry = (min(min_x, max_x), min(min_y, max_y), width, height)
+        if geometry is not None and self._img_w > 0 and self._img_h > 0:
+            # 防御: 有些离线数据只填了 grid_size, map_min/map_max 还留着默认的
+            # ±2048, 底图范围会比有效战区还小 —— 这种"边界"不可信, 继续往下退。
+            size = getattr(info, "grid_size", (0.0, 0.0))
+            if geometry[2] + 1e-6 >= size[0] and geometry[3] + 1e-6 >= size[1]:
+                return geometry[2] / self._img_w, geometry[3] / self._img_h
+        if (grid is not None and grid.metres > 0
+                and grid.step[0] > 1e-9 and grid.step[1] > 1e-9):
+            # 老数据没有 map_min/map_max: 退回"两格同尺寸", 但至少贴着裁剪网格
+            return grid.metres / grid.step[0], grid.metres / grid.step[1]
+        size = getattr(info, "grid_size", None)
+        if size and size[0] > 0 and size[1] > 0 and self._img_w > 0 and self._img_h > 0:
+            return size[0] / self._img_w, size[1] / self._img_h
+        return None
+
+    def _distance_m(self, player: MapObj, x: float, y: float) -> float | None:
+        scale = self._metres_per_pixel()
+        if scale is None or player.x is None or player.y is None:
+            return None
+        mx, my = scale
+        dx = (x - player.x) * self._img_w * mx
+        dy = (y - player.y) * self._img_h * my
+        return math.hypot(dx, dy)
+
+    @staticmethod
+    def _format_distance(metres: float) -> str:
+        if metres >= 10000.0:
+            return f"{metres / 1000.0:.1f} km"
+        if metres >= 1000.0:
+            return f"{metres / 1000.0:.2f} km"
+        return f"{metres:.0f} m"
+
+    def _course_heading_deg(self) -> float | None:
+        """机头/航迹朝向(北=0, 顺时针)。
+
+        优先用逐帧位移(与绿线判定同一口径; 地面停车拿不到就退回罗盘), 最后才用 /map_obj 的 dx,dy。
+        """
+        delta = self._flight_delta
+        if delta is not None:
+            dx, dy = self._metre_vector(delta[0] * self._img_w, delta[1] * self._img_h)
+            if abs(dx) > 1e-9 or abs(dy) > 1e-9:
+                heading = math.degrees(math.atan2(dx, -dy)) % 360.0
+                self._heading_cache = (heading, monotonic())
+                return heading
+        # 悬停/两帧重合时沿用最近 3 秒的航迹朝向，免得角度提示一闪一闪
+        cached = self._heading_cache
+        if cached is not None and monotonic() - cached[1] <= 3.0:
+            return cached[0]
+        att = getattr(self.overlay, "_att", None)
+        if att is not None and getattr(att, "valid", False):
+            return float(att.heading) % 360.0
+        obj = self._player_obj
+        if obj is not None and (obj.dx or obj.dy):
+            dx, dy = self._metre_vector(obj.dx * self._img_w, obj.dy * self._img_h)
+            return math.degrees(math.atan2(dx, -dy)) % 360.0
+        return None
+
+    def _metre_vector(self, dx: float, dy: float) -> tuple[float, float]:
+        """像素位移 → 地图米。格子不是正方形时, 角度必须按真实长宽比算。"""
+        scale = self._metres_per_pixel()
+        if scale is None:
+            return dx, dy
+        return dx * scale[0], dy * scale[1]
+
+    def _bearing_deg(self, player: MapObj, x: float, y: float) -> float:
+        dx, dy = self._metre_vector((x - player.x) * self._img_w,
+                                   (y - player.y) * self._img_h)
+        return math.degrees(math.atan2(dx, -dy)) % 360.0
+
+    @staticmethod
+    def _turn_offset(target_deg: float, heading_deg: float | None) -> float | None:
+        if heading_deg is None:
+            return None
+        return (target_deg - heading_deg + 180.0) % 360.0 - 180.0
+
+    @staticmethod
+    def _format_turn(offset: float | None) -> str:
+        if offset is None:
+            return ""
+        if abs(offset) <= 1.0:
+            return tr("已对准")
+        side = tr("右") if offset > 0 else tr("左")
+        degrees = abs(offset)
+        return f"{side} {degrees:.0f}°" if degrees >= 10.0 else f"{side} {degrees:.1f}°"
+
+    def _refresh_fire_control_guides(self, objs: list[MapObj]) -> None:
+        self.clear_fire_control_guides()
+        markers = self._fire_control_items
+        if not markers:
+            return
+        if (self._base is None or self._objs_stale or self._public_layout
+                or not getattr(self.overlay, "_online", False)
+                or getattr(self.win, "_map_locked", False)):
+            for item in markers:
+                item.set_info("")
+            return
+        player = next((o for o in objs if o.is_player and not o.is_segment), None)
+        fire_controls = [o for o in objs if is_fire_control(o)]
+        if player is None or player.x is None or player.y is None or not fire_controls:
+            for item in markers:
+                item.set_info("")
+            return
+        runways = [o for o in objs if o.type == "airfield"]
         width, height = self._img_w, self._img_h
-        source = (player.x * width, player.y * height)
-        geometry = map_geometry(self._radio_info)
-        span_x, span_y = geometry[2:] if geometry is not None else (width, height)
-        scale = (span_x / width, span_y / height) if geometry is not None else None
+        position = (player.x * width, player.y * height)
         movement = None
         if self._flight_delta is not None:
             dx, dy = self._flight_delta
-            movement = (dx * span_x, dy * span_y)
+            movement = (dx * width, dy * height)
+        heading = self._course_heading_deg()
+        scale = self._metres_per_pixel()
+        for target_obj, item in zip(fire_controls, markers):
+            target = (target_obj.x * width, target_obj.y * height)
+            approach = runway_approach(position, target, runways, width, height,
+                                       metres_per_pixel=scale)
+            start, end = approach if approach is not None else (position, target)
+            if start == end:
+                continue
+            if approach is not None:
+                color = "#63e4ef"
+            else:
+                aligned = movement is not None and course_aligned(
+                    self._metre_vector(*movement),
+                    self._metre_vector(*position),
+                    self._metre_vector(*target))
+                color = "#63e68a" if aligned else "#ff9898"
+            pen = QPen(QColor(color), 1.5)
+            pen.setCosmetic(True)
+            pen.setStyle(Qt.DashLine if approach else Qt.SolidLine)
+            line = self._scene.addLine(*start, *end, pen)
+            line.setZValue(6.0)
+            line.setAcceptedMouseButtons(Qt.NoButton)
+            self._fire_control_guides.append(line)
+            # 距离常显；转向提示只有勾选后才加（跑道引导是另一回事，不加转向）
+            parts = []
+            distance = self._distance_m(player, target_obj.x, target_obj.y)
+            if distance is not None:
+                parts.append(self._format_distance(distance))
+            if self._ccrp_turn_hint and approach is None:
+                offset = self._turn_offset(self._bearing_deg(player, target_obj.x, target_obj.y), heading)
+                hint = self._format_turn(offset)
+                if hint:
+                    parts.append(hint)
+            item.set_info(" · ".join(parts), color)
 
-        markers = [(item, obj.x, obj.y)
-                   for item, obj in zip(self._fire_control_items, (o for o in objs if is_fire_control(o)))]
-        if terminal.isVisible():
-            terminal.set_red(self._fire_control_red)
-            markers.append((terminal, *terminal_xy))
-        runways = [o for o in objs if o.type == "airfield"]
-        extensions = set()
-        readout_font = QFont(_map_label_font())
-        readout_font.setPixelSize(15)
-        for item, x, y in markers:
-            target = (x * width, y * height)
-            item.setPos(*target)
-            delta = ((x - player.x) * span_x, (y - player.y) * span_y)
-            error = course_error(movement, delta) if movement is not None else None
-            distance_text = f"{math.hypot(*delta) / 1000:.2f} km" if scale is not None else "— km"
-            angle_text = f"{error:.2f}°" if error is not None else "—°"
-            item.set_readout(f"{distance_text}  ·  {angle_text}", readout_font)
-            approach = runway_approach(source, target, runways, width, height, metres_per_pixel=scale)
-            if approach is None or item is terminal:
-                aligned = error is not None and error <= COURSE_TOLERANCE_DEG + 1e-9
-                self._add_fire_control_guide(source, target, "#63e68a" if aligned else "#ff9898")
-            if approach is not None and approach not in extensions:
-                extensions.add(approach)
-                self._add_fire_control_guide(*approach, "#63e4ef", dashed=True)
+    # ---- 轰炸目标(给没有 CCRP 的飞机人工瞄准) ----
+    def bomb_target(self) -> tuple[float, float] | None:
+        return self._bomb_target
 
-    def _add_fire_control_guide(self, start, end, color: str, *, dashed: bool = False) -> None:
-        if start == end:
+    def set_bomb_target(self, x: float, y: float, attached: bool | None = None) -> None:
+        self._bomb_target = (min(1.0, max(0.0, float(x))), min(1.0, max(0.0, float(y))))
+        if attached is not None:
+            self._bomb_attached = bool(attached)
+        self.bomb_target_changed.emit(self._bomb_target)
+        self._refresh_bomb_target(self._last_objs)
+
+    def attach_bomb_point(self, point: tuple[float, float]) -> None:
+        """一键附着：把轰炸目标钉在地图实际的 bombing_point 上。"""
+        self.set_bomb_target(point[0], point[1], attached=True)
+
+    def clear_bomb_target(self) -> None:
+        if self._bomb_target is None and not self._bomb_items:
             return
-        pen = QPen(QColor(color), 1.5)
-        pen.setCosmetic(True)
-        if dashed:
-            pen.setStyle(Qt.DashLine)
-        line = self._scene.addLine(*start, *end, pen)
-        line.setZValue(6.0)
-        line.setAcceptedMouseButtons(Qt.NoButton)
-        self._fire_control_guides.append(line)
+        self._bomb_target = None
+        self._bomb_attached = False
+        self._clear_bomb_items()
+        self.bomb_target_changed.emit(None)
+
+    def _bombing_points(self, objs: list[MapObj] | None) -> list[MapObj]:
+        return [o for o in (objs or [])
+                if not o.is_segment and o.x is not None and o.y is not None
+                and ("bombing_point" == (o.type or "").lower()
+                     or "bombing_point" == (o.icon or "").lower())]
+
+    def bombing_points(self) -> list[tuple[float, float]]:
+        return [(o.x, o.y) for o in self._bombing_points(self._last_objs)]
+
+    def _set_bomb_target_at(self, pos) -> None:
+        if self._img_w <= 0 or self._img_h <= 0 or not self.viewport().rect().contains(pos):
+            return
+        if self._bomb_target is not None and self._bomb_items:
+            if (self.mapFromScene(self._bomb_items[0].pos()) - pos).manhattanLength() <= 15:
+                self.clear_bomb_target()       # 再点一下同一个点 = 取消
+                return
+        scene = self.mapToScene(pos)
+        x, y = scene.x() / self._img_w, scene.y() / self._img_h
+        points = self._bombing_points(self._last_objs)
+        if points:
+            def gap(o: MapObj) -> float:
+                return math.hypot((o.x - x) * self._img_w, (o.y - y) * self._img_h)
+            near = min(points, key=gap)
+            if gap(near) <= BOMB_POINT_SNAP_PX:      # 点得够近就吸附到轰炸点本身
+                self.set_bomb_target(near.x, near.y, attached=True)
+                return
+        self.set_bomb_target(x, y, attached=False)
+
+    def _clear_bomb_items(self) -> None:
+        for item in self._bomb_items:
+            self._scene.removeItem(item)
+        self._bomb_items.clear()
+        for line in self._bomb_guides:
+            self._scene.removeItem(line)
+        self._bomb_guides.clear()
+
+    def _fall_seconds(self) -> float | None:
+        """按高度粗略估算落弹时间（忽略空气阻力，只用垂直分量）。"""
+        st = getattr(self.overlay, "_st", None)
+        altitude = getattr(st, "altitude_m", None)
+        if altitude is None:
+            return None
+        height = max(float(altitude), 0.0)
+        att = getattr(self.overlay, "_att", None)
+        vertical = 0.0
+        if att is not None and att.valid:
+            v = getattr(att, "vario", None)
+            if v:
+                vertical = float(v)
+            elif st is not None and getattr(st, "vy_ms", None) is not None:
+                vertical = float(st.vy_ms)   # 无仪表机型(如 F-15EX): 用 /state 的 Vy
+        return (vertical + math.sqrt(vertical * vertical + 2.0 * GRAVITY_MS2 * height)) / GRAVITY_MS2
+
+    def _release_countdown_text(self, player: MapObj, x: float, y: float) -> str:
+        """距"投放点"还剩几秒 = 到目标的飞行时间 − 落弹时间。
+
+        投放点 = 此时松弹, 炸弹正好落在目标上的位置; 沿着目标方向飞, 剩余距离
+        除以**接近速度**(速度在目标方向上的分量), 再减掉落弹时间。
+        背向/侧向目标(接近速度≈0)或拿不到速度/高度时不显示。
+        """
+        st = getattr(self.overlay, "_st", None)
+        tas = getattr(st, "tas_kmh", None) if st is not None else None
+        fall = self._fall_seconds()
+        if tas is None or fall is None:
+            return ""
+        speed = float(tas) / 3.6
+        if speed < 5.0:                     # 地面停着/滑行时没有意义
+            return ""
+        distance = self._distance_m(player, x, y)
+        if distance is None:
+            return ""
+        closing = speed
+        bearing = self._bearing_deg(player, x, y)
+        course = self._course_heading_deg()
+        if bearing is not None and course is not None:
+            diff = math.radians((bearing - course + 180.0) % 360.0 - 180.0)
+            closing = speed * math.cos(diff)
+        if closing <= 1.0:                  # 背向或横向掠过, 倒计时无意义
+            return ""
+        remaining = distance / closing - fall
+        if remaining > FALL_TIME_CAP_S:
+            return ">999 s"
+        if remaining >= 0.0:
+            return tr("投放 ~{0:.1f} s", remaining)
+        return tr("已过投放点 {0:.1f} s", -remaining)
+
+    def _refresh_bomb_target(self, objs: list[MapObj]) -> None:
+        for line in self._bomb_guides:
+            self._scene.removeItem(line)
+        self._bomb_guides.clear()
+        if self._bomb_target is None or self._base is None:
+            self._clear_bomb_items()
+            return
+        points = self._bombing_points(objs)
+        if self._bomb_attached and points:
+            x0, y0 = self._bomb_target
+            nearest = min(points, key=lambda o: math.hypot(o.x - x0, o.y - y0))
+            if math.hypot(nearest.x - x0, nearest.y - y0) <= 0.03:
+                self._bomb_target = (nearest.x, nearest.y)   # 附着: 跟着轰炸点走
+        x, y = self._bomb_target
+        item = self._bomb_items[0] if self._bomb_items else None
+        if item is None:                     # 每帧复用同一个图元, 避免 8Hz 重建造成闪动
+            item = BombTargetMarker()
+            item.setZValue(43.0)
+            self._scene.addItem(item)
+            self._bomb_items.append(item)
+        width, height = self._img_w, self._img_h
+        item.setPos(x * width, y * height)
+        item.setToolTip(tr('[轰炸目标] ({0:.3f},{1:.3f})', x, y))
+        # 断线/过期帧重绘时不能再把倒计时和引导线画回来: 它们只对实时数据有意义。
+        live = bool(getattr(self.overlay, "_online", False)) and not self._objs_stale
+        parts: list[str] = []
+        color = "#ffd23f"
+        player = next((o for o in objs if o.is_player and not o.is_segment), None)
+        if player is not None and player.x is not None and player.y is not None:
+            position = (player.x * width, player.y * height)
+            target = (x * width, y * height)
+            distance = self._distance_m(player, x, y)
+            if distance is not None:
+                parts.append(self._format_distance(distance))
+            offset = self._turn_offset(self._bearing_deg(player, x, y), self._course_heading_deg())
+            hint = self._format_turn(offset)
+            if hint:
+                parts.append(hint)
+            movement = None
+            if self._flight_delta is not None:
+                dx, dy = self._flight_delta
+                movement = (dx * width, dy * height)
+            aligned = movement is not None and course_aligned(
+                self._metre_vector(*movement),
+                self._metre_vector(*position),
+                self._metre_vector(*target))
+            color = "#63e68a" if (live and aligned) else "#ffd23f"
+            if live and position != target:
+                pen = QPen(QColor(color), 1.5)
+                pen.setCosmetic(True)
+                line = self._scene.addLine(*position, *target, pen)
+                line.setZValue(6.0)
+                line.setAcceptedMouseButtons(Qt.NoButton)
+                self._bomb_guides.append(line)
+        if self._bomb_attached:
+            parts.insert(0, tr("轰炸点"))
+        item.set_info(" · ".join(parts), color)
+        item.set_time(self._release_countdown_text(player, x, y)
+                      if player is not None and live else "")
 
     def _add_fire_control(self, o: MapObj) -> FireControlMarker:
         item = FireControlMarker(self._fire_control_red)
@@ -1955,6 +2222,8 @@ class MapView(QGraphicsView):
         item.setToolTip(tr('[火控指定点 SPI] ({0:.3f},{1:.3f})', o.x, o.y))
         self._scene.addItem(item)
         self._fire_control_items.append(item)
+        if not self._fire_control_timer.isActive():
+            self._fire_control_timer.start()
         return item
 
     def _add_air_target(self, o: MapObj):

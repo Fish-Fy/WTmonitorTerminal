@@ -115,6 +115,8 @@ QPushButton[destructive="true"]:hover {{ border-color: {DANGER}; color: {DANGER}
 QPushButton:disabled, QComboBox:disabled {{ color: {DIM}; background: {PANEL}; border-color: {BORDER}; }}
 QPushButton[sidebarNav="true"] {{ padding: 4px 5px; }}
 QPushButton[sidebarNav="true"]:checked {{ border-color: {ACCENT}; color: {ACCENT}; }}
+QPushButton[refreshHot="true"] {{ border-color: {ACCENT}; background: {PANEL}; }}
+QPushButton[refreshBusy="true"] {{ border-color: {ACCENT}; background: {PANEL}; }}
 QPushButton[schemeAction="true"] {{ padding: 4px 8px; }}
 QTabBar#workspaceTabs::tab {{
     background: {PANEL};

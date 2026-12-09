@@ -67,6 +67,7 @@ class UiPrefs:
     # 警戒比例沿用旧键。None = 没动过，跟随 config.yaml。
     guard_radius: float | None = None
     guard_circle: bool = True
+    ccrp_turn_hint: bool = False      # 火控目标旁显示"向左/右偏几度"
     teammate_trails: bool = False
     teammate_deaths: bool = False
     teammate_heading: bool = False
@@ -171,6 +172,7 @@ class UiPrefs:
             "show_ticket_eta": self.show_ticket_eta,
             "guard_radius": self.guard_radius,
             "guard_circle": self.guard_circle,
+            "ccrp_turn_hint": self.ccrp_turn_hint,
             "teammate_trails": self.teammate_trails,
             "teammate_deaths": self.teammate_deaths,
             "teammate_heading": self.teammate_heading,
@@ -226,6 +228,7 @@ class UiPrefs:
             p.chat_translation = _bool(flags.get("chat_translation"), p.chat_translation)
             p.show_ticket_eta = _bool(flags.get("show_ticket_eta"), p.show_ticket_eta)
             p.guard_circle = _bool(flags.get("guard_circle"), p.guard_circle)
+            p.ccrp_turn_hint = _bool(flags.get("ccrp_turn_hint"), p.ccrp_turn_hint)
             p.teammate_trails = _bool(flags.get("teammate_trails"), p.teammate_trails)
             p.teammate_deaths = _bool(flags.get("teammate_deaths"), p.teammate_deaths)
             p.teammate_heading = _bool(flags.get("teammate_heading"), p.teammate_heading)

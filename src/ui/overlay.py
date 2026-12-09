@@ -219,6 +219,8 @@ class MapOverlay(QWidget):
     def stale(self) -> bool:
         if self._att is None:
             return True
+        if self._att.pitch is None or self._att.roll is None:
+            return True                     # 没姿态(可能是没有地平仪的机型，估不出来时)
         dt = self._clock() - self._last_rx
         # 断流太久、或时钟出现回跳(换过时间源): 一律宁可显示"无信号", 不拿旧读数冒充实时
         return dt > self.stale_after or dt < 0
@@ -229,8 +231,10 @@ class MapOverlay(QWidget):
         dt = max(0.0, now - self._tick_t)
         self._tick_t = now
         if self._att is not None and self._att.valid:
-            self._shown_pitch = approach(self._shown_pitch, self._att.pitch, dt, self.tau)
-            self._shown_roll = approach(self._shown_roll, self._att.roll, dt, self.tau)
+            if self._att.pitch is not None:
+                self._shown_pitch = approach(self._shown_pitch, self._att.pitch, dt, self.tau)
+            if self._att.roll is not None:
+                self._shown_roll = approach(self._shown_roll, self._att.roll, dt, self.tau)
             self._shown_heading = approach_angle(self._shown_heading, self._att.heading, dt, self.tau) \
                 if self._shown_heading is not None else self._att.heading
         self.update()
@@ -336,6 +340,17 @@ class MapOverlay(QWidget):
         small = QFont("Segoe UI")
         small.setPixelSize(12 if r.width() >= 120 else 10)
         p.setFont(small)
+        if not stale and getattr(self._att, "estimated", False):
+            p.save()
+            p.setPen(QColor(255, 190, 60))
+            tag = QFont("Segoe UI")
+            tag.setPixelSize(9)
+            p.setFont(tag)
+            p.drawText(QRect(body.x() + 4, body.y() + 2, body.width() - 8, 12),
+                       Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "≈" + tr("估算"))
+            p.restore()
+            p.setFont(small)
+            p.setPen(QColor(240, 240, 240) if not stale else QColor(150, 150, 150))
         footer = QRect(r.x() + 2, r.bottom() - 28, r.width() - 4, 26)
         if stale:
             p.drawText(footer, Qt.AlignmentFlag.AlignCenter, tr("姿态 无信号"))

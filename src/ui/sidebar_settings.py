@@ -100,6 +100,13 @@ class SidebarSettings(QScrollArea):
                     self._check(group, key, tr(ITEM_LABELS[key]), lambda k=key: mv.overlay.is_on(k),
                                 lambda on, k=key: self._vehicle(k, on))
         else:
+            group = self._group(
+                layout, tr("火控 · 轰炸目标"),
+                tr("在地图上单击鼠标中键设置/清除火控点（靠近红色轰炸点会自动吸附）：显示距离、左右偏角与投放倒计时，对正后变绿。"))
+            self._check(group, "ccrp_turn_hint", tr("显示偏离目标角度"),
+                        lambda: win.ui_prefs.ccrp_turn_hint, win.set_ccrp_turn_hint)
+            self.checks["ccrp_turn_hint"].setToolTip(
+                tr("只影响火控指定点(CCRP)的标签；轰炸目标始终显示偏角。"))
             group = self._group(layout, tr("战局信息"))
             self._check(group, "show_ticket_eta", tr("显示预计结束时间"),
                         lambda: win.ui_prefs.show_ticket_eta, win.set_ticket_eta_visible)

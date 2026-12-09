@@ -17,6 +17,18 @@ def course_error(movement: Point, target_delta: Point) -> float | None:
     return degrees(atan2(abs(dx * ty - dy * tx), dx * tx + dy * ty))
 
 
+def course_aligned(movement: Point, position: Point, target: Point) -> bool:
+    """Whether the course points at the target, forward, within 1° (map pixels)."""
+    if movement == (0, 0):
+        return False
+    dx, dy = movement
+    tx, ty = target[0] - position[0], target[1] - position[1]
+    if dx * tx + dy * ty <= 0:
+        return False
+    error = degrees(atan2(abs(dx * ty - dy * tx), dx * tx + dy * ty))
+    return error <= COURSE_TOLERANCE_DEG + 1e-9
+
+
 def runway_approach(player: Point, target: Point, runways: list[MapObj],
                     width: float, height: float, *,
                     metres_per_pixel: Point | None = None) -> tuple[Point, Point] | None:
