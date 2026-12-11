@@ -80,11 +80,20 @@ def run():
                 window.show()
                 app.processEvents()
                 require(window.diagnostics_button.text() == "诊断", "诊断入口未显示")
-                require((resources / "诊断.cmd").is_file(), "独立诊断脚本未打包")
+                from src import diagnostics as app_diagnostics
+                diagnostic_report = app_diagnostics.report(root, version)
+                require("诊断报告" in diagnostic_report and "[启动自检]" in diagnostic_report, "诊断报告内容异常")
                 report["diagnostics"] = True
                 if version:
                     require(window.update_button.text() == "检查更新", "更新入口未显示")
-                    require((resources / "install_update.ps1").is_file(), "更新辅助程序未打包")
+                    # 更新安装由新版本程序自己完成：确认模块已打包，且拒绝不合规的工作目录
+                    from src.update_finish import FINISH_FLAG, InstallFailure, Installer
+                    require(FINISH_FLAG == "--finish-update", "更新安装入口缺失")
+                    try:
+                        Installer(Path(tempfile.gettempdir()), os.getpid())
+                        require(False, "更新安装未校验工作目录")
+                    except InstallFailure:
+                        pass
                     report["update_controls"] = True
                 from src.agent.heatmaps import BUNDLED_HEATMAP_PACK
                 if (resources / BUNDLED_HEATMAP_PACK).is_file():
@@ -156,7 +165,9 @@ def run():
                 phone_panel = PhonePanel(window)
                 require(phone_panel.repair.isEnabled(), "热点修复按钮不可用")
                 program, arguments = repair_command(window.phone_mirror.server.bound_port)
-                require(Path(program).is_file() and "-EncodedCommand" in arguments, "防火墙修复命令不可用")
+                require(Path(program).name.lower() == "netsh.exe" and "add" in arguments
+                        and "remoteip=192.168.137.0/24" in arguments, "防火墙修复命令不可用")
+                require(sys.platform != "win32" or Path(program).is_file(), "找不到系统 netsh.exe")
                 phone_panel.deleteLater()
                 report["hotspot_repair_available"] = True
                 window.phone_mirror.capture()

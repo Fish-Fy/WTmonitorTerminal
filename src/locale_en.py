@@ -521,7 +521,6 @@ MESSAGES = {
     "无法连接时，请检查专用网络防火墙和路由器设备隔离。": "If you cannot connect, check the private network firewall and your router's client isolation.",
     "地址已复制": "URL copied",
     "等待 Windows 管理员确认并配置防火墙…": "Waiting for Windows approval and firewall setup…",
-    "无法启动 Windows PowerShell，防火墙修复未执行。": "Windows PowerShell could not start. The firewall rule was not updated.",
     "防火墙修复异常结束，请重试。": "The firewall repair stopped unexpectedly. Try again.",
     "热点防火墙已修复（端口 {0}）。请在手机刷新 192.168.137.1 的地址。": "Hotspot access repaired (port {0}). Reload the 192.168.137.1 page on your phone.",
     "已取消管理员确认，防火墙未修改。可再次点击修复。": "Administrator approval was cancelled. You can retry the firewall repair.",
@@ -653,6 +652,7 @@ MESSAGES = {
     "更新完成": "Update complete",
     "上次更新未完成。": "The previous update did not finish.",
     "软件更新": "Software update",
+    "正在安装更新，完成后会自动打开新版本…": "Installing the update. The new version will open when it is done…",
     "打开 GitHub": "Open GitHub",
     "打开夸克下载": "Open Quark download",
     "取消下载此次更新？": "Cancel this download?",
@@ -691,4 +691,5 @@ MESSAGES = {
     "找不到完整的便携版程序目录。": "Could not find a complete portable installation.",
     "程序文件与个人数据的位置有重叠，无法安全地自动更新。": "Program files and personal data overlap. Automatic update cannot continue.",
     "程序所在磁盘的可用空间不足。": "The installation drive does not have enough free space.",
+    "启动自检发现 {0} 个问题，详见 logs 文件夹中的日志": "Startup check found {0} problem(s). See the logs folder for details.",
 }

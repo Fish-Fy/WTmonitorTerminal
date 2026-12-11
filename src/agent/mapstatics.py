@@ -185,6 +185,8 @@ def rebind_scenes(data_root: Path, keep: str, sources: list[str]) -> None:
         if name != keep:
             scenes.pop(name, None)
             _LAST_WRITE.pop(name, None)
+            _LAST_ITEMS.pop(name, None)
+    _LAST_ITEMS.pop(keep, None)
     mapimg.atomic_write(statics_path(data_root), json.dumps(
         {"version": VERSION, "scenes": scenes}, ensure_ascii=False, indent=1).encode("utf-8"))
 
@@ -194,11 +196,31 @@ def _mark_written(scene: str) -> None:
 
 
 _LAST_WRITE: dict[str, float] = {}          # 场景 -> 上次写盘(monotonic), 只为"玩家动了"这种小事节流
+_LAST_ITEMS: dict[str, list] = {}           # 场景 -> 最近一次读到/写入的记录，用来在读盘、拿锁之前就判定"不用写"
+
+
+def remember(data_root: Path, scene: str | None, objs, *,
+             player_interval: float = 10.0) -> bool:
+    """见 _remember_locked。先在内存里判断：没变化、或只是玩家挪了位置且还在节流窗口内，
+    就直接返回 —— 不读 statics.json，也不拿地图库的锁（界面线程每帧都会调用这里，
+    以前每帧整文件读一遍，地图库合并期间界面还会被锁卡住）。"""
+    if not scene:
+        return False
+    items = extract(objs)
+    if not items:
+        return False
+    known = _LAST_ITEMS.get(scene)
+    if known is not None:
+        if known == items:
+            return False
+        if (_strip_player(known) == _strip_player(items)
+                and time.monotonic() - _LAST_WRITE.get(scene, 0.0) < player_interval):
+            return False
+    return _remember_locked(data_root, scene, items, player_interval)
 
 
 @mapimg.synchronized
-def remember(data_root: Path, scene: str | None, objs, *,
-             player_interval: float = 10.0) -> bool:
+def _remember_locked(data_root: Path, scene: str, items: list[dict], player_interval: float) -> bool:
     """把这一帧里的静态要素记下来（有变化才写盘）。
 
     * **没有任何静态要素时绝不写** —— 免得多帧空数据把缓存擦掉;
@@ -206,18 +228,15 @@ def remember(data_root: Path, scene: str | None, objs, *,
     * **只有我自己的位置变了** ⇒ 最多每 `player_interval` 秒写一次。
       玩家每秒都在动, 不节流就是 2 次/秒的 fsync + 原子替换, 纯属糟蹋盘。
     """
-    if not scene:
-        return False
-    items = extract(objs)
-    if not items:
-        return False
     scenes = read_all(data_root)
     old = (scenes.get(scene) or {}).get("items")
     if old == items:
+        _LAST_ITEMS[scene] = items
         return False
     if old and _strip_player(old) == _strip_player(items):
         now = time.monotonic()
         if now - _LAST_WRITE.get(scene, 0.0) < player_interval:
+            _LAST_ITEMS[scene] = old
             return False                      # 只是玩家挪了个位置: 等下一次节流窗口再写
     scenes[scene] = {"saved": int(time.time()), "items": items}
     if len(scenes) > MAX_SCENES:                       # 太大就按保存时间丢最老的
@@ -228,4 +247,5 @@ def remember(data_root: Path, scene: str | None, objs, *,
     mapimg.atomic_write(statics_path(data_root),
                         json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"))
     _mark_written(scene)
+    _LAST_ITEMS[scene] = items
     return True

@@ -31,7 +31,7 @@ def install_task_crops(data_root: Path, resources: Path) -> None:
         return
     for scene, entry in maps.items():
         try:
-            meta = mapimg.read_meta(data_root, scene)
+            meta = mapimg.read_meta_checked(data_root, scene)
             pending = [(layout, entry["layouts"].get(public_layout_key(layout)))
                        for layout in meta.get("public_layouts", [])
                        if isinstance(layout, dict) and "crop_bounds" not in layout
@@ -44,7 +44,8 @@ def install_task_crops(data_root: Path, resources: Path) -> None:
                     continue
             for layout, bounds in pending:
                 layout["crop_bounds"] = bounds
-            mapimg.write_meta(data_root, scene, meta)
+            if mapimg.write_meta(data_root, scene, meta):
+                log.info("已为地图「%s」安装 %d 个任务裁剪范围", scene, len(pending))
         except (OSError, ValueError, KeyError, TypeError):
             log.exception("Could not install public task crops for %s", scene)
 
@@ -66,7 +67,7 @@ def install_sun_city(data_root: Path, resources: Path) -> None:
             raise ValueError("Unexpected Sun City map checksum")
         public = json.loads((supplied / "meta.json").read_text(encoding="utf-8"))
         thumbnail = (supplied / "thumb.png").read_bytes()
-        meta = mapimg.read_meta(data_root, SCENE)
+        meta = mapimg.read_meta_checked(data_root, SCENE)   # 读不出就不装（OSError 会被下面记录）
         for key in ("kinds", "kind_rule", "public_level", "public_layouts"):
             if key in public:
                 meta.setdefault(key, public[key])
@@ -80,5 +81,6 @@ def install_sun_city(data_root: Path, resources: Path) -> None:
         mapimg.atomic_write(mapimg.meta_path(data_root, SCENE),
                             json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
         mapimg.atomic_write(applied, b"installed\n")
+        log.info("已安装日耀之城地图更新")
     except (OSError, ValueError, KeyError):
         log.exception("Could not install the Sun City map update")

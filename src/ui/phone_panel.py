@@ -1,22 +1,26 @@
 """侧栏手机连接入口。"""
 import sys
+import threading
 
-from PySide6.QtCore import QProcess, QSignalBlocker
+from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import (QApplication, QCheckBox, QHBoxLayout, QLabel, QPlainTextEdit,
                                QPushButton, QSpinBox, QVBoxLayout, QWidget)
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
 
 from ..i18n import tr
-from ..web.firewall import repair_command
+from ..web.firewall import repair_hotspot_rule
 from .sidebar_settings import map_mode_combo
 
 
 class PhonePanel(QWidget):
+    _repair_result = Signal(int)             # 后台线程 → 界面线程（排队连接）
+
     def __init__(self, window):
         super().__init__()
         self.mirror = window.phone_mirror
-        self._repair_process = None
+        self._repair_process = None          # 修复进行中时为后台线程
+        self._repair_result.connect(self._repair_finished)
         self._repair_port = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -96,22 +100,24 @@ class PhonePanel(QWidget):
     def _repair_hotspot(self):
         if self._repair_process is not None or not self.mirror.running or sys.platform != "win32":
             return
-        self._repair_port = self.mirror.server.bound_port
-        program, arguments = repair_command(self._repair_port)
-        process = QProcess(self)
-        self._repair_process = process
-        process.finished.connect(self._repair_finished)
-        process.errorOccurred.connect(self._repair_error)
+        self._repair_port = port = self.mirror.server.bound_port
+
+        def work():
+            try:
+                code = repair_hotspot_rule(port)
+            except Exception:                 # noqa: BLE001 - 结果必须回到界面，否则按钮一直不可用
+                import logging
+                logging.getLogger(__name__).exception("热点防火墙修复异常")
+                code = -1
+            self._repair_result.emit(code)
+
+        self._repair_process = threading.Thread(target=work, name="firewall-repair", daemon=True)
         self.repair_status.setText(tr("等待 Windows 管理员确认并配置防火墙…"))
         self.refresh()
-        process.start(program, arguments)
+        self._repair_process.start()
 
-    def _repair_error(self, error):
-        if error == QProcess.ProcessError.FailedToStart:
-            self._repair_done(tr("无法启动 Windows PowerShell，防火墙修复未执行。"))
-
-    def _repair_finished(self, code, status):
-        if status != QProcess.ExitStatus.NormalExit:
+    def _repair_finished(self, code):
+        if code == -1:
             message = tr("防火墙修复异常结束，请重试。")
         elif code == 0:
             message = tr('热点防火墙已修复（端口 {0}）。请在手机刷新 192.168.137.1 的地址。', self._repair_port)
@@ -122,11 +128,9 @@ class PhonePanel(QWidget):
         self._repair_done(message)
 
     def _repair_done(self, message):
-        process = self._repair_process
-        if process is None:
+        if self._repair_process is None:
             return
         self._repair_process = None
-        process.deleteLater()
         self.repair_status.setText(message)
         self.refresh()
 

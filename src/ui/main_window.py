@@ -27,7 +27,6 @@ from ..agent.chat_translation import ChatTranslator
 from ..agent import mapimg
 from ..agent import mapstatics
 from ..agent import task_layout
-from .. import diagnostics
 from ..agent.heatmaps import HeatmapArchive, HeatmapPackStatus, heatmap_placement
 from ..agent.spawn_detection import MODES as SPAWN_MODES, layout_areas
 from ..agent.mapinfo import MapInfo
@@ -189,7 +188,6 @@ class MainWindow(FramelessWindow):
         # 独立置顶透明小窗: 交战车型速览 + 告警横幅(浮在游戏画面右侧, 点击穿透)
         oc = cfg.combat_overlay
         self._combat_overlay = CombatOverlay(ttl=oc.ttl, max_rows=oc.max_rows) if oc.enabled else None
-        self.clear_log: list[str] = []          # 每次清空的原因留痕(悬案终结器)
         self._veh_kind = "unknown"            # 我在开的载体类型: air/ground/other/unknown
         self._online = False                  # 8111 接口是否在线(刷新按钮据此点亮)
         self._map_locked = False              # 手动选图(离线规划)后锁住, 不再跟随游戏地图
@@ -790,7 +788,9 @@ class MainWindow(FramelessWindow):
         event = code, selection.source, selection.reason
         if event != self._last_heatmap_diagnostic:
             self._last_heatmap_diagnostic = event
-            diagnostics.record(self.root, "heatmap", code, source=selection.source, reason=selection.reason)
+            log.log(logging.INFO if code == "HEATMAP_READY" else logging.WARNING,
+                    "热力图：%s（来源 %s%s）", code, selection.source,
+                    f"，原因 {selection.reason}" if selection.reason else "")
 
     def _refresh_heatmap_panels(self):
         for key in ("map", "library"):
@@ -881,7 +881,11 @@ class MainWindow(FramelessWindow):
         """威胁告警落地: 状态栏文字 + 自定义音效(可空) + 悬浮窗横幅(游戏里看得见)。"""
         msg = alert.message
         self.statusBar().showMessage(f"⚠ {msg}", 8000)
-        log.info("威胁告警: %s", msg)
+        # 日志不记玩家昵称：连杀只记类型和次数
+        if isinstance(alert, RampageNotice):
+            log.info("威胁告警: %s ×%d", "连杀嘉奖" if alert.award else "连续击杀", alert.count)
+        else:
+            log.info("威胁告警: 附近队友连续阵亡 ×%d", alert.count)
         self._sfx.play()
         mirror = getattr(self, "phone_mirror", None)
         if mirror is not None and mirror.running:
@@ -1472,7 +1476,11 @@ class MainWindow(FramelessWindow):
         if notice:
             self._threat_alert(notice)
         if not (self.map_view._area_editor or self.map_view._connect_from):
-            self.statusBar().showMessage(tr('对象: {0}', len(objs)), 2000)
+            # 每秒 8 帧：只在状态栏空闲或正显示对象数时写，别把其他提示（新局、告警、改名等）冲掉。
+            bar = self.statusBar()
+            current = bar.currentMessage()
+            if not current or current.startswith(tr('对象: {0}', "")):
+                bar.showMessage(tr('对象: {0}', len(objs)), 2000)
 
     def _refresh_ticket_eta(self) -> None:
         seconds = None
@@ -1576,7 +1584,7 @@ class MainWindow(FramelessWindow):
         for e in (() if self._map_locked else rings):
             it = by_id.get(getattr(e, "id", 0))
             self.map_view.mark_my_death(it.display if it else tr("我被击落"))
-        self._announce(self.alerts.on_feed(items))
+        self._announce(self.alerts.on_feed(items), log_as="你被击落")
         self._update_badges()                   # 面板折着也要能看见"又来了几条"
 
     def _flush_kill_judgments(self) -> None:
@@ -1606,11 +1614,11 @@ class MainWindow(FramelessWindow):
         self._apply_attitude()
         self._announce(self.alerts.on_state(st))
 
-    def _announce(self, reasons) -> None:
-        """在状态栏显示文字告警。"""
+    def _announce(self, reasons, log_as: str | None = None) -> None:
+        """在状态栏显示文字告警。log_as：原文带玩家昵称时，日志里只记告警类型。"""
         for msg in reasons or ():
             self.statusBar().showMessage(f"⚠ {msg}", 6000)
-            log.info("告警: %s", msg)
+            log.info("告警: %s", log_as or msg)   # log_as: 原文带昵称时只记类型
 
     # ---------------- 载具识别(仅本局) ----------------
     def _tick_roster(self):
@@ -2077,9 +2085,6 @@ class MainWindow(FramelessWindow):
                 self._show_preferred_map()
         why = reason or self.battle.last_reason or tr("未记录原因")
         line = f"#{self.battle.battle_id} {why}"
-        self.clear_log.append(line)
-        if len(self.clear_log) > 50:
-            del self.clear_log[:-50]
         self.event_panel.clear_feed()
         self._feed_seen.clear()
         self.alerts.reset()
@@ -2087,14 +2092,7 @@ class MainWindow(FramelessWindow):
         message = (tr("本局已清空 · {0}", why) if self.battle.hud_closed
                    else tr('新一局开始（第 {0} 局）· {1}', self.battle.battle_id, why))
         self.statusBar().showMessage(message, 8000)
-        log.info("清空识别池: %s", line)
-        try:
-            p = self.data_root / "diagnostic" / "clears.log"
-            p.parent.mkdir(parents=True, exist_ok=True)
-            with p.open("a", encoding="utf-8") as fh:
-                fh.write(f"{time.strftime('%H:%M:%S')} {line}\n")
-        except OSError:
-            pass                                # 诊断日志不该影响主流程
+        log.info("清空识别池: %s", line)        # 原因留痕统一进 logs/wtmonitor.log
 
     def _maybe_show_unconnected(self):
         # 简单提示: 若 1.5s 后仍离线, 给状态栏提示
@@ -2571,7 +2569,9 @@ class MainWindow(FramelessWindow):
         canonical = mapimg.resolve_scene(self.data_root, self._scene)
         local = {scheme.id: scheme for scheme in self._schemes}
         # Keep schemes moved here by map maintenance while honoring local deletions.
-        stored = markers_store.load_schemes(self.data_root, canonical)
+        # 严格读取：读不出就抛给 persist_schemes 弹窗，不能当空库合并后覆盖。
+        path = markers_store.scheme_file(self.data_root, canonical)
+        stored = markers_store.read_schemes(path) if path.exists() else []
         combined = {scheme.id: scheme for scheme in stored
                     if scheme.id not in self._known_scheme_ids or scheme.id in local}
         combined.update(local)
@@ -2608,10 +2608,16 @@ class MainWindow(FramelessWindow):
             self.persist_schemes()
             self._refresh_scheme_list()
         else:
-            # 写入目标地图的方案库, 但不切换
-            others = markers_store.load_schemes(self.data_root, scene)
-            others.append(s)
-            markers_store.save_schemes(self.data_root, scene, others)
+            # 写入目标地图的方案库, 但不切换。严格读取：读不出就提示，不能当空库覆盖。
+            try:
+                path = markers_store.scheme_file(self.data_root, scene)
+                others = markers_store.read_schemes(path) if path.exists() else []
+                others.append(s)
+                markers_store.save_schemes(self.data_root, scene, others)
+            except (OSError, ValueError) as exc:
+                log.warning("给地图 %s 新建方案失败，保留原文件: %s", scene, exc)
+                QMessageBox.warning(self, tr("方案未保存"), str(exc))
+                return
             QMessageBox.information(self, tr("提示"), tr('已为地图 [{0}] 新建方案 [{1}]。', scene, name))
 
     def choose_scheme_for(self, scene: str | None, scheme: Scheme | None):

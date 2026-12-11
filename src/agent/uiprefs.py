@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,7 @@ from .live_maps import MAP_MODES
 from ..i18n import DEFAULT_LANGUAGE, normalize_language
 
 UI_STATE_FILE = "ui_state.json"
+log = logging.getLogger(__name__)
 WINDOW_LAYOUTS = {"auto": "自动", "landscape": "横屏", "portrait": "竖屏"}
 HEATMAP_CONTROLS = {
     "heatmap_opacity": ("透明度", 100),
@@ -97,6 +100,8 @@ class UiPrefs:
     heatmap_contrast: int = 100
     heatmap_red: int = 100
     heatmap_blue: int = 100
+    # 启动时 ui_state.json 存在却读不出来（被占用等）：本次运行不保存，免得用默认值把用户设置覆盖掉。
+    read_only: bool = field(default=False, repr=False, compare=False)
 
     @classmethod
     def defaults(cls) -> "UiPrefs":
@@ -253,7 +258,10 @@ class UiPrefs:
         return p
 
     def save(self, data_root: Path | str) -> Path | None:
-        """失败一律静默: 存不下偏好不影响功能。"""
+        """存不下偏好不影响功能：失败返回 None 并记警告。"""
+        if self.read_only:
+            log.warning("启动时未能读取 %s，本次运行不保存界面设置，以免覆盖原有设置", UI_STATE_FILE)
+            return None
         temporary = None
         try:
             p = Path(data_root) / UI_STATE_FILE
@@ -264,7 +272,8 @@ class UiPrefs:
                 json.dump(self.to_dict(), stream, ensure_ascii=False, indent=2)
             os.replace(temporary, p)
             return p
-        except Exception:
+        except Exception as error:
+            log.warning("界面设置保存失败：%s", error)
             return None
         finally:
             if temporary is not None:
@@ -275,8 +284,35 @@ class UiPrefs:
 
     @classmethod
     def load(cls, data_root: Path | str) -> "UiPrefs":
+        """文件不存在 ⇒ 默认值；暂时读不出 ⇒ 默认值且本次不保存；内容损坏 ⇒ 先备份再用默认值。
+
+        以前一律静默回落默认，下一次改任何设置就用默认值覆盖原文件（语言、窗口、热力图参数全丢）。
+        """
+        path = Path(data_root) / UI_STATE_FILE
         try:
-            raw = json.loads((Path(data_root) / UI_STATE_FILE).read_text(encoding="utf-8-sig"))
-        except Exception:
+            payload = path.read_bytes()
+        except FileNotFoundError:
             return cls.defaults()
-        return cls.from_dict(raw)
+        except OSError as error:
+            log.warning("无法读取 %s（%s），本次使用默认界面设置且不保存", UI_STATE_FILE, error)
+            prefs = cls.defaults()
+            prefs.read_only = True
+            return prefs
+        try:
+            raw = json.loads(payload.decode("utf-8-sig"))
+            if not isinstance(raw, dict):
+                # 合法 JSON 但根不是对象（列表、字符串、null）：按损坏处理，先备份再用默认值，
+                # 否则默认值会在下次保存时直接覆盖掉原文件。
+                raise ValueError(f"根节点应为对象，实际是 {type(raw).__name__}")
+            return cls.from_dict(raw)
+        except (UnicodeDecodeError, ValueError) as error:
+            backup = path.with_name(f"{UI_STATE_FILE}.bad-{time.strftime('%Y%m%d-%H%M%S')}")
+            try:
+                os.replace(path, backup)
+            except OSError as move_error:
+                log.warning("%s 已损坏（%s）且无法备份（%s），本次不保存界面设置", UI_STATE_FILE, error, move_error)
+                prefs = cls.defaults()
+                prefs.read_only = True
+                return prefs
+            log.warning("%s 已损坏（%s），已备份为 %s，界面设置恢复默认", UI_STATE_FILE, error, backup.name)
+            return cls.defaults()

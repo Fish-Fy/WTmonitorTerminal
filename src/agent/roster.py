@@ -326,6 +326,13 @@ class Roster:
         me_key = player_key(self.my_nick)
         if old_key != me_key:
             self._self_vehicle = None
+            # 旧昵称那行若只是构造时自动加的「本人」、从没在文案里出现过，就删掉，
+            # 否则它会以「未定阵营 · 存活」一直挂到本局结束。
+            old = self._entries.get(old_key)
+            if (old is not None and old.seen <= 1 and not old.vehicles and not old.kills
+                    and not old.dead_at and not old.left_at and old_key not in self._teammates
+                    and not any(old_key in edge[:2] for edge in self._edges)):
+                del self._entries[old_key]
         self._camps = None
         self._pins.clear()
         for entry in self._entries.values():

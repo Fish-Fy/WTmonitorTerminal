@@ -45,3 +45,8 @@ web:
   host: 0.0.0.0
   port: 8321
 data_dir: data
+logging:
+  max_file_mb: 2      # 单个日志文件上限（MB，1–50）
+  backups: 5          # 每类日志保留的旧文件份数（1–20）
+  crash_max_mb: 1     # crash.log 上限（MB，1–10）
+  debug: false        # 额外记录 DEBUG，排查问题时临时打开
