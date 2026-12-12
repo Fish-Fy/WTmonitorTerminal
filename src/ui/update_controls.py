@@ -4,6 +4,7 @@ from __future__ import annotations
 from queue import Empty, SimpleQueue
 import shutil
 from threading import Event, Thread
+import logging
 import time
 
 import httpx
@@ -16,6 +17,8 @@ from PySide6.QtWidgets import (
 
 from ..i18n import tr
 from .. import diagnostics, updater
+
+log = logging.getLogger("wt.update")
 
 
 class ReleaseNotesView(QTextBrowser):
@@ -131,6 +134,7 @@ class UpdateButton(QPushButton):
             status.replace(status.with_name(".wt-update-error.previous.txt"))
         except OSError:
             pass
+        log.warning("上次更新未完成：%s", detail[:500])
         self._message(tr("上次更新未完成。"), detail)
 
     def _message(self, text, detail="", links=False, history=False):
@@ -221,13 +225,13 @@ class UpdateButton(QPushButton):
             return
         try:
             self.helper = updater.launch_installer(self.work, self.resources)
-        except (OSError, ValueError) as error:
-            diagnostics.record(self.window.root, "update-helper", "UPDATE_HELPER_START_FAILED", phase="helper",
-                               version=self.release.tag, error=error)
+        except (OSError, ValueError, updater.UpdateError) as error:
+            log.warning("无法启动新版本完成安装：%s", error)
             self._message(tr("无法启动更新器。"), str(error), links=True)
             return
         self.phase = "install"
-        self.deadline = time.monotonic() + 12
+        # 新版本首次启动时杀软会先扫描，给足时间
+        self.deadline = time.monotonic() + 30
         self.setEnabled(False)
         self.setText(tr("准备重启…"))
         self.timer.start()
@@ -235,6 +239,7 @@ class UpdateButton(QPushButton):
     def _poll(self):
         if self.phase == "install":
             if (self.work / "accepted").is_file():
+                log.info("新版本已接手安装，关闭当前版本")
                 self.work = None
                 self.phase = ""
                 self.timer.stop()
@@ -243,9 +248,9 @@ class UpdateButton(QPushButton):
                 exit_code = self.helper.poll()
                 if exit_code is None:
                     self.helper.kill()
-                diagnostics.record(self.window.root, "update-helper", "UPDATE_HELPER_NO_RESPONSE", phase="helper",
-                                   version=self.release.tag, exit_code=exit_code)
                 (self.work / "accepted").unlink(missing_ok=True)
+                log.warning("新版本没有接手安装 %s（%s）", self.release.tag,
+                            f"已退出，退出码 {exit_code}" if exit_code is not None else "超时")
                 self._idle()
                 self._message(tr("更新器未能启动。请稍后重试，或手动下载更新。"), links=True)
             return

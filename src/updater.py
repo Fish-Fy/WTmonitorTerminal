@@ -7,21 +7,24 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import base64
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import stat
 import tempfile
-from threading import Event, Lock
+from threading import Event, Lock, Thread
+import time
 from zipfile import BadZipFile, ZipFile
 
 import httpx
 
-from . import diagnostics
 from .external_process import start_system_program
-from .i18n import tr
+from .i18n import language, tr
 
+log = logging.getLogger("wt.update")
+WORK_PREFIX = "wt-update-"
 
 REPOSITORY = "Fish-Fy/WTmonitorTerminal"
 RELEASE_URL = f"https://github.com/{REPOSITORY}/releases/latest"
@@ -162,7 +165,13 @@ def history_notes(data_root):
 
 
 def check_latest(client, current):
-    return _from_release_feeds(client, lambda metadata: identify_release(metadata, current))
+    release = _from_release_feeds(client, lambda metadata: identify_release(metadata, current))
+    if release:
+        log.info("发现新版 %s（当前 %s，完整包 %.1f MiB%s）", release.tag, current, release.size / 1024**2,
+                 f"，轻量包 {release.light.size / 1024**2:.1f} MiB" if release.light else "")
+    else:
+        log.info("检查更新：当前 %s 已是最新", current)
+    return release
 
 
 def latest_release_notes(client):
@@ -188,6 +197,8 @@ def _from_release_feeds(client, read_metadata):
                 raise ValueError("invalid tag")
             return read_metadata(metadata)
         except (httpx.HTTPError, UpdateError, ValueError, AttributeError, KeyError, TypeError) as error:
+            log.warning("读取版本信息失败（%s）：%s", "GitHub" if feed == API_URL else "Gitee",
+                        f"{type(error).__name__} {error}"[:300])
             if feed == gitee_feed:
                 raise UpdateError(tr("无法从官方发布源取得可验证的版本信息。")) from error
 
@@ -273,8 +284,11 @@ def download(client, release, target, cancel, progress):
                         task.result()
                     except (httpx.HTTPError, UpdateError, OSError) as error:
                         errors.append(f"{tr(source)}: {error}")
+                        if not stop.is_set():
+                            log.warning("下载线路失败（%s）：%s", source, f"{type(error).__name__} {error}"[:300])
                         continue
                     stop.set()
+                    log.info("下载完成并通过 SHA-256 校验（线路：%s，%.1f MiB）", source, release.size / 1024**2)
                     winner = part
                     break
                 else:
@@ -411,13 +425,14 @@ def prepare(client, release, root, data_root, cancel, progress):
     phase = "preflight"
     mode = "light" if release.light else "full"
     work = None
-    diagnostics.record(root, "update-prepare", "UPDATE_PREPARING", version=version, mode=mode)
+    log.info("开始准备更新 %s（%s）", version, "轻量更新优先" if release.light else "完整更新")
     try:
         ensure_install_root(root, data_root)
         if shutil.disk_usage(root).free < 4 * release.size:
             raise UpdateError(tr("程序所在磁盘的可用空间不足。"))
         phase = "workspace"
-        work = Path(tempfile.mkdtemp(prefix=".wt-update-", dir=root))
+        # 普通目录名（不以点号开头）：隐藏风格的临时目录是杀毒软件的可疑特征之一
+        work = Path(tempfile.mkdtemp(prefix=WORK_PREFIX, dir=root))
         stage = work / "stage"
         package = work / "download.zip"
         if release.light:
@@ -430,9 +445,8 @@ def prepare(client, release, root, data_root, cancel, progress):
             except UpdateCancelled:
                 raise
             except (OSError, UpdateError, ValueError, BadZipFile, NotImplementedError) as error:
-                code = "UPDATE_LIGHT_DOWNLOAD_FAILED" if phase == "light-download" else "UPDATE_LIGHT_REBUILD_FAILED"
-                diagnostics.record(root, "update-fallback", code, version=version, phase=phase, error=error,
-                                   reason=_update_error_reason(error))
+                log.warning("轻量更新不可用（阶段 %s，原因 %s），改用完整更新：%s", phase,
+                            _update_error_reason(error), f"{type(error).__name__} {error}"[:300])
                 package.unlink(missing_ok=True)
                 if stage.exists():
                     shutil.rmtree(stage)
@@ -448,29 +462,74 @@ def prepare(client, release, root, data_root, cancel, progress):
             (work / NOTES_FILE).write_text(release.notes, encoding="utf-8")
         package.unlink()
         check_cancel(cancel)
-        diagnostics.record(root, "update-prepare", "UPDATE_PREPARED", version=version, mode=mode)
+        log.info("更新 %s 已解压并校验（%s），等待用户确认安装", version, "轻量" if mode == "light" else "完整")
         return work
     except BaseException as error:
         if work is not None:
             shutil.rmtree(work, ignore_errors=True)
-        if isinstance(error, Exception):
-            code = "UPDATE_CANCELLED" if isinstance(error, UpdateCancelled) else "UPDATE_PREPARE_FAILED"
-            diagnostics.record(root, "update-prepare", code, version=version, mode=mode, phase=phase, error=error,
-                               reason=_update_error_reason(error))
+        if isinstance(error, UpdateCancelled):
+            log.info("用户取消了更新下载")
+        elif isinstance(error, Exception):
+            log.warning("准备更新失败（阶段 %s，原因 %s）：%s", phase, _update_error_reason(error),
+                        f"{type(error).__name__} {error}"[:300])
         raise
 
 
-def launch_installer(work, resources, *, parent_pid=None):
-    # Only the installed helper is run. The new package cannot choose the install paths.
-    script = (resources / "install_update.ps1").read_text(encoding="utf-8")
-    command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+def launch_installer(work, resources=None, *, parent_pid=None):
+    """启动已通过 SHA-256 校验的新版本程序，由它等本进程退出后完成替换（见 update_finish）。
+
+    不再经 PowerShell 执行编码脚本：那种做法会被杀毒软件的行为检测当成木马。
+    安装路径不由新包决定：新版本只认 WT_UPDATE_WORK 的上一级目录，并校验自己就在 work/stage 里。
+    """
+    from .update_finish import FINISH_FLAG
+
+    helper = work / "stage" / EXE
+    if not helper.is_file():
+        raise UpdateError(tr("更新包程序文件不完整，或内部版本号不符。"))
+    log.info("启动新版本完成安装")
     return start_system_program(
-        [str(shell), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
-        cwd=work.parent,
+        [str(helper), FINISH_FLAG], cwd=work.parent, hidden=False,
         environment={"WT_UPDATE_PARENT": str(parent_pid if parent_pid is not None else os.getpid()),
-                     "WT_UPDATE_WORK": str(work), "PYINSTALLER_RESET_ENVIRONMENT": "1"},
+                     "WT_UPDATE_WORK": str(work), "WT_UPDATE_LANG": language()},
     )
+
+
+def _remove_finished_work(work, wait_seconds=90.0):
+    """新版本写 done 后退出；它退出前 stage 里的文件仍被占用，所以重试删除。"""
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        if (work / "done").is_file():
+            try:
+                shutil.rmtree(work)
+                log.info("已清理更新临时目录")
+                return
+            except OSError:
+                pass
+        time.sleep(0.5)
+    log.warning("更新临时目录未能清理：%s", work.name)
+
+
+def cleanup_finished_updates(root, *, current=None, wait_seconds=30.0):
+    """清理已结束（有 done 标记）的更新临时目录。没有 done 的保留：可能是回滚失败留下的旧版本备份。
+
+    刚回滚重启时，安装进程可能还没退出、仍占用 stage 里的文件，所以重试一会儿。
+    """
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        pending = [work for work in root.glob(WORK_PREFIX + "*")
+                   if work != current and work.is_dir() and (work / "done").is_file()]
+        for work in list(pending):
+            try:
+                shutil.rmtree(work)
+                log.info("已清理更新临时目录：%s", work.name)
+                pending.remove(work)
+            except OSError:
+                pass
+        if not pending or time.monotonic() > deadline:
+            for work in pending:
+                log.warning("更新临时目录未能清理：%s", work.name)
+            return
+        time.sleep(1.0)
 
 
 def mark_started():
@@ -483,5 +542,9 @@ def mark_started():
     try:
         signal.touch(exist_ok=False)
     except OSError:
+        log.warning("无法通知更新程序：新版本已启动")
         return None
+    log.info("更新完成：新版本已启动")
+    if signal.parent.name.startswith(WORK_PREFIX):
+        Thread(target=_remove_finished_work, args=(signal.parent,), name="update-cleanup", daemon=True).start()
     return notes

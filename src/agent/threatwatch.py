@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Iterable
 
 from ..i18n import tr
-from .roster import normalize_key
+from .roster import normalize_key, player_key
 from .teammate_tracks import AircraftLossTracker, match_teammates
 
 MOVE_EPS = 0.02        # 逐帧身份继承阈值(归一化): 5Hz 下任何单位一帧挪不了这么远
@@ -170,7 +170,8 @@ class RampageWatch:
     def feed_kill(self, actor: str | None, vehicle: str | None,
                   victim: str | None, t: float) -> RampageNotice | None:
         """吃一条击杀文案(已解析)。触发时返回告警。"""
-        key = normalize_key(actor or "")
+        # 按玩家归一: 嘉奖文案里的联队前缀可能写成「⋇ TAG^」, 击杀文案是「^TAG^」。
+        key = player_key(actor or "")
         if not key:
             return None
         t = float(t or 0.0)
@@ -199,10 +200,12 @@ class RampageWatch:
     def feed_award(self, actor: str | None, vehicle: str | None, title: str, count: int,
                    t: float) -> RampageNotice | None:
         """按游戏嘉奖本身的计数报告，不把奖章当成新的击杀。"""
-        key = normalize_key(actor or "")
+        key = player_key(actor or "")
         if not key or not title or not self._can_report(key, count, t):
             return None
-        return RampageNotice((actor or "").strip(), (vehicle or "").strip(), count, award=title)
+        # 有击杀记录时用击杀文案里的名字显示（嘉奖里的前缀写法不规范）
+        display = self._label.get(key, ((actor or "").strip(), ""))[0]
+        return RampageNotice(display, (vehicle or "").strip(), count, award=title)
 
     def _can_report(self, key: str, count: int, t: float) -> bool:
         if count < self._count:

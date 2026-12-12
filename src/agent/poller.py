@@ -10,9 +10,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 from PySide6.QtCore import QThread, Signal
 
 from ..config import Config
+from ..diagnostics import host_label
 from .client import WTClient, detect_port
 from .chat_translation import parse_chat
 from .mission import extract_scene_name
@@ -38,6 +40,24 @@ _STATE_RETRY_INTERVAL = 0.15
 _SAME_IMAGE_GRACE_SEC = 3.0
 _SAME_IMAGE_RECHECK_SEC = 5.0
 _MAP_OBJECT_HZ = 8
+_SLOW_MAP_CACHE_MS = 200
+
+
+def report_poll_error(endpoint: str, error: BaseException) -> None:
+    """轮询中单个接口失败时的统一日志出口：按错误类型分级，绝不静默吞掉。
+
+    * 超时 / 连接断开：游戏加载、切场景时的正常抖动 → DEBUG（WT_DEBUG 或 logging.debug 打开才记）
+    * 接口返回 HTTP 错误码 → WARNING
+    * 返回内容解析失败、写缓存失败、代码 bug 等其他异常 → WARNING，附调用栈
+    同一条消息一分钟内只记前 3 次（diagnostics 的防刷屏过滤），所以每轮都调用也不会刷屏。
+    """
+    if isinstance(error, httpx.TransportError):           # 含超时、连接被拒、连接中断
+        log.debug("接口 %s 请求失败：%s", endpoint, type(error).__name__)
+    elif isinstance(error, httpx.HTTPStatusError):
+        log.warning("接口 %s 返回 HTTP %s", endpoint, error.response.status_code)
+    else:
+        log.warning("接口 %s 处理失败：%s: %s", endpoint, type(error).__name__, error,
+                    exc_info=(type(error), error, error.__traceback__))
 
 
 def _pseudo_scene(mi: MapInfo) -> str | None:
@@ -221,6 +241,7 @@ class Poller(QThread):
 
             while not self._stop.is_set():
                 now = time.monotonic()
+                self.heartbeat = now           # 运行中检查据此判断循环是否卡住
 
                 # 离线降级: 只按 1Hz 发一次短超时探活, 不要对死端口扇出 5 路 2s 超时请求
                 # (否则 stop() 要等一整轮才退出, 见 _PROBE_* 注释)。
@@ -244,6 +265,8 @@ class Poller(QThread):
                         chat_cursor = 0
                         chat_seeded = False
                         self.resume_evt_id = self.resume_dmg_id = self.resume_chat_cursor = 0
+                    log.info("已连接游戏接口 %s:%s%s", host_label(self.cfg.host), self._port,
+                             "（短暂断线后恢复）" if offline_at is not None and now - offline_at < DEFAULT_OFFLINE_GRACE else "")
                     offline_at = state_failure_at = None
                     self.connection_changed.emit(True)
                     if st:
@@ -260,7 +283,8 @@ class Poller(QThread):
                         state_failure_at = None
                         if st:
                             self.state_changed.emit(st)
-                    except Exception:
+                    except Exception as error:
+                        report_poll_error("/state", error)
                         failed_at = time.monotonic()
                         if state_failure_at is None:
                             state_failure_at = failed_at
@@ -270,6 +294,7 @@ class Poller(QThread):
                             continue
                         online = False
                         offline_at = failed_at
+                        log.info("游戏接口无响应，转为离线探测（游戏关闭、回到桌面或接口卡顿）")
                         have_img = False       # 掉线/重开后底图与 gen 都不能信, 下一轮重新取
                         map_ready = False
                         mi_raw = {}
@@ -293,7 +318,8 @@ class Poller(QThread):
                         self.indicators_changed.emit(
                             parse_indicators(indicators,
                                              invert_pitch=at.invert_pitch, invert_roll=at.invert_roll))
-                    except Exception:
+                    except Exception as error:
+                        report_poll_error("/indicators", error)
                         self.indicators_changed.emit(None)
 
                 # 中途止血: 各请求本身带超时, 越早发现停止信号退出越快
@@ -350,7 +376,14 @@ class Poller(QThread):
                                                   and now - same_image_since >= _SAME_IMAGE_GRACE_SEC)
                                     if not same_base or reuse_base:
                                         # 同一几何可能有多套底图，底图与方案跟随缓存确认的实际目录名。
+                                        cache_started = time.monotonic()
                                         actual = ensure_base_cache(self.data_root, sig, data).parent.name
+                                        cache_ms = (time.monotonic() - cache_started) * 1000
+                                        log.info("底图切换：%s（hud=%s, gen=%s）", actual, mi.hud_type, gen)
+                                        if cache_ms > _SLOW_MAP_CACHE_MS:
+                                            # 期间轮询暂停、地图库锁被占用（界面上依赖该锁的操作也会等）
+                                            log.warning("底图入库耗时 %.0f ms（查重/合并），这段时间实时数据暂停更新",
+                                                        cache_ms)
                                         self.scene_changed.emit(actual)
                                         self.map_changed.emit(img, actual)
                                         have_img = True
@@ -368,8 +401,8 @@ class Poller(QThread):
                                     # 失败只记日志，禁止为了记拒绝原因创建无底图目录。
                         map_ready = bool(mi.valid and have_img and last_sig == sig
                                          and last_gen == gen and last_view == view)
-                    except Exception:
-                        log.debug("map_info/map.img 拉取失败", exc_info=True)
+                    except Exception as error:
+                        report_poll_error("/map_info.json + /map.img", error)
 
                 if mi_raw.get("valid") and vehicle_type:
                     self.vehicle_type_observed.emit(vehicle_type)
@@ -400,7 +433,8 @@ class Poller(QThread):
                                 checked_map_raw = None
                                 next_map = 0
                         self._emit_map_objects(objs, checked)
-                    except Exception:
+                    except Exception as error:
+                        report_poll_error("/map_obj.json", error)
                         checked_map_raw = None
                         self._emit_map_objects([], False)
 
@@ -425,8 +459,8 @@ class Poller(QThread):
                         # 防止集合无限增长: 仅保留最近 400 条
                         if len(seen_event_ids) > 400:
                             seen_event_ids = set(sorted(seen_event_ids)[-400:])
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        report_poll_error("/hudmsg", error)
                     # 先把这批战报送出去, 再让后面的停止检查决定是否 break:
                     # 刷新时 stop() 可能正好落在两次 await 之间, 此时游标已经前移,
                     # 若在 emit 之前 break, 这几条就永远拉不回来了(新线程从游标之后开始)。
@@ -444,6 +478,7 @@ class Poller(QThread):
                         status = str(m.get("status") or "").strip().lower() if isinstance(m, dict) else ""
                         if status and status != last_mission_status:
                             last_mission_status = status
+                            log.info("对局状态：%s", status)
                             self.mission_status_changed.emit(status)
                         scene = extract_scene_name(m, mi_raw)
                         if not scene and mi_raw:
@@ -459,8 +494,8 @@ class Poller(QThread):
                             # （重复面板行 + 重复告警）。游标与去重集只在「重连」时归零, 见上面探活分支。
                             # 只有底图经内容匹配确认后的真实缓存名才能发给 UI。
                             # 几何伪名不能覆盖已经识别出的人工命名地图。
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        report_poll_error("/mission.json", error)
 
                 if chat_revision != self.chat_revision:
                     chat_revision = self.chat_revision
@@ -477,8 +512,8 @@ class Poller(QThread):
                             if self.chat_enabled:
                                 self.chat_messages.emit(chat_revision, fresh)
                         chat_seeded = True
-                    except Exception:
-                        pass
+                    except Exception as error:
+                        report_poll_error("/gamechat", error)
 
                 upcoming = [v for v in (next_state, next_ind, next_objs, next_map, next_hud, next_mission) if v > 0]
                 sleep_for = max(0.0, min(upcoming) - time.monotonic()) if upcoming else 0.05
@@ -490,11 +525,12 @@ class Poller(QThread):
         self.map_objects_frame.emit(objects, checked)
 
     def run(self) -> None:
+        threading.current_thread().name = "wt-poller"      # 日志里显示的线程名
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
             loop.run_until_complete(self._poll_loop())
         except Exception:
-            log.exception("轮询线程崩溃")
+            log.exception("轮询线程崩溃，实时数据将停止更新，需要重启程序")
         finally:
             loop.close()

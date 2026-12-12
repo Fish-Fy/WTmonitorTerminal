@@ -28,7 +28,6 @@ from src import updater
 from src.agent.heatmaps import BUNDLED_HEATMAP_PACK, HeatmapArchive
 
 
-DIAGNOSTIC_SCRIPT = "诊断.cmd"
 UPDATE_INSTRUCTIONS = """WTMonitorTerminal 战术终端 · 程序更新包
 
 请在已安装的战术终端中点击「检查更新」，下载并校验后选择「安装新版」。完整程序更新包和轻量更新包均供这个功能使用。
@@ -36,8 +35,7 @@ UPDATE_INSTRUCTIONS = """WTMonitorTerminal 战术终端 · 程序更新包
 首次安装、手动重装或旧终端启动失败时，请下载不含 Update 的完整便携包。
 
 能打开终端时，从「检查更新」下方点击「诊断」，再选择「复制诊断报告」。
-无法打开时，在已安装目录双击「诊断.cmd」，也可以运行「_internal\\诊断.cmd」。脚本默认可只检查文件，也可按提示启动一次并记录退出代码。
-报告保存在 Windows 临时目录，脚本会显示保存位置。报告由用户自行复制或发送。
+无法打开时，请把已安装目录下的 logs 文件夹打包发送。日志中用户目录显示为 ~，局域网地址会被隐去，不主动记录昵称和聊天内容；发送前可以先打开看一下。
 """
 
 
@@ -63,6 +61,7 @@ def strip_local_audio_sections(source: str) -> str:
 
 def public_config():
     config = json.loads(json.dumps(asdict(Config())))
+    config.pop("load_issues", None)  # 运行时诊断字段，不写进配置文件
     config["identity"]["my_nick"] = ""
     config["config_blk_path"] = ""
     config["alerts"]["sound_file"] = ""
@@ -360,9 +359,6 @@ def main():
         public_config(), allow_unicode=True, sort_keys=False)
     (stage / "config.yaml").write_text(config, encoding="utf-8")
     package_data = [("config.yaml", "."), ("src/web/static", "src/web/static")]
-    script = (ROOT / "assets" / DIAGNOSTIC_SCRIPT).read_text(encoding="utf-8")
-    (stage / DIAGNOSTIC_SCRIPT).write_text(script, encoding="utf-8", newline="\r\n")
-    package_data.append((DIAGNOSTIC_SCRIPT, "."))
     for asset in ("assets/app.ico", "assets/fonts/rajdhani/Rajdhani-Bold.ttf",
                   "assets/fonts/rajdhani/OFL.txt"):
         destination = stage / asset
@@ -392,8 +388,7 @@ def main():
         package_data.append((attribution, "licenses"))
     if release_version:
         (stage / updater.VERSION_FILE).write_text("v" + release_version + "\n", encoding="ascii")
-        shutil.copyfile(ROOT / "assets/install_update.ps1", stage / "install_update.ps1")
-        package_data.extend([("update-version.txt", "."), ("install_update.ps1", ".")])
+        package_data.append(("update-version.txt", "."))   # 安装由新版本程序自己完成，不再带 PowerShell 脚本
         release_note = ROOT / "release/github" / f"RELEASE-v{release_version}.md"
         if release_note.is_file():
             shutil.copyfile(release_note, stage / updater.NOTES_FILE)
@@ -424,7 +419,6 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
     payload = work / "dist/WTMonitorTerminal"
     # 配置另放一份到 exe 同级，接收者可直接编辑；包内默认配置同样经过清理。
     shutil.copyfile(stage / "config.yaml", payload / "config.yaml")
-    shutil.copyfile(stage / DIAGNOSTIC_SCRIPT, payload / DIAGNOSTIC_SCRIPT)
     map_files = bundle_maps(payload) if args.include_maps else set()
     map_count = sum(path.name == "base.png" for path in map_files)
     includes_sun_city_update = release_version in {"1.1.1", "1.1.2", "1.1.3", "1.1.4", "1.1.5", "1.1.6"}
@@ -478,9 +472,8 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
 默认未开启网络共享；无需向公网转发端口。
 
 {update_note}诊断
-若终端能打开，点击「诊断」并选择「复制诊断报告」。若双击 EXE 报错，运行旁边的「诊断.cmd」。
-脚本会显示 UTF-8 文本报告的保存位置。按提示可额外启动终端一次，记录 Windows 退出代码。
-诊断报告只包含固定状态、版本号和错误代码，由用户自行复制发送。
+若终端能打开，点击「诊断」并选择「复制诊断报告」。若双击 EXE 打不开或闪退，把程序目录下的 logs 文件夹打包发送。
+诊断报告和日志中用户目录显示为 ~，局域网地址会被隐去，不主动记录昵称和聊天内容；由用户自行查看后复制发送。
 
 数据与隐私
 {maps_note}

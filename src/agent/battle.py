@@ -5,6 +5,7 @@ HUD 缓冲可跨局，结算后先暂停接收，重新入场时只交付新局�
 """
 from __future__ import annotations
 
+import logging
 import time
 from math import isfinite
 from typing import Any, Callable, Iterable
@@ -18,6 +19,9 @@ LAST_KILL = "last_kill"
 FIRST_BLOOD = "first_blood"
 SELF_QUIT = "self_quit"
 FINISHED_MISSION_STATUSES = frozenset(("success", "fail", "failed"))
+
+# 对局时间线：进出战场、开始/停止接收战报。只在状态变化时记，一局几行。
+log = logging.getLogger("wt.battle")
 
 
 class BattleWatcher:
@@ -46,7 +50,14 @@ class BattleWatcher:
         self.last_reason = reason
         self.battle_id += 1
 
+    def _reopen_hud(self, why: str) -> None:
+        if self.hud_closed:
+            log.info("开始接收第 %d 局战报（%s）", self.battle_id, why)
+        self.hud_closed = False
+
     def _close_hud(self) -> None:
+        if not self.hud_closed:
+            log.info("停止接收战报，等待下一局")
         self.hud_closed = True
         self._closed_at = self._max_t
         self._max_t = None
@@ -80,7 +91,7 @@ class BattleWatcher:
                         self._closed_at = t
                     cut = idx + 1
                     continue
-                self.hud_closed = False
+                self._reopen_hud("战报时钟重新开始" if restarted else "收到本局首杀")
                 cut = idx
             elif (self._closed_at is not None and signal != FIRST_BLOOD
                   and (not timed or t == self._closed_at or ending)):
@@ -118,7 +129,7 @@ class BattleWatcher:
         if status == "running" and self._mission_finished:
             self._mission_finished = False
             if self._map_valid is not False:
-                self.hud_closed = False
+                self._reopen_hud("任务重新开始")
         return False
 
     def scene_changed(self, scene: str | None) -> bool:
@@ -144,6 +155,7 @@ class BattleWatcher:
         if not now:
             if previous is None and self._max_t is None and not self.hud_closed:
                 # 终端在机库启动时，8111 也可能返回客户端留存的战报。
+                log.info("当前不在战场，忽略游戏里残留的上一局战报")
                 self._left_battle = True
                 self._close_hud()
             if self._invalid_since is None:
@@ -151,10 +163,11 @@ class BattleWatcher:
                 return False
             if not self._left_battle and t - self._invalid_since >= self.valid_grace:
                 self._left_battle = True
+                log.info("离开战场（地图已无效 %.0f 秒）", t - self._invalid_since)
                 return self._finish(tr("离开战场（回大厅）已 {0:.0f}s", t - self._invalid_since))
             return False
         if self._left_battle or previous is False:
-            self.hud_closed = False
+            self._reopen_hud("进入战场")
         self._invalid_since = None
         self._left_battle = False
         return False

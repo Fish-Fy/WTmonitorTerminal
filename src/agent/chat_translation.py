@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 import html
+import logging
 import re
 import threading
 import time
@@ -12,6 +13,8 @@ import unicodedata
 import httpx
 from PySide6.QtCore import QThread, Signal
 from .translation_services import PROVIDERS, PRIORITY, TranslationError, translate_text, translation_response
+
+log = logging.getLogger(__name__)
 
 
 def clean_chat(text: str) -> str:
@@ -93,11 +96,13 @@ class ChatTranslator(QThread):
             self._condition.notify_all()
 
     def run(self) -> None:
+        threading.current_thread().name = "wt-translate"   # 日志里显示的线程名
         cache = OrderedDict()
         generation = -1
         available_after = {provider: 0.0 for provider in PRIORITY}
         next_request = {provider: 0.0 for provider in PRIORITY}
         client = None
+        failing: set[str] = set()      # 已记过失败的服务，恢复时记一行
         try:
             while True:
                 with self._condition:
@@ -148,6 +153,9 @@ class ChatTranslator(QThread):
                             if not translated:
                                 raise TranslationError("翻译服务返回空内容")
                             selected = provider
+                            if provider in failing:
+                                failing.discard(provider)
+                                log.info("翻译服务恢复: %s", provider)
                             for term in ("tws", "cas", "fox 1", "fox 2", "fox 3"):
                                 if re.search(r"\b" + re.escape(term) + r"\b", key, re.I):
                                     translated += " · " + TERMS[term]
@@ -160,6 +168,19 @@ class ChatTranslator(QThread):
                             limited = isinstance(error, TranslationError) or (
                                 isinstance(error, httpx.HTTPStatusError) and error.response.status_code in (403, 429))
                             available_after[provider] = time.monotonic() + (300 if limited else 30)
+                            failing.add(provider)
+                            # 只记服务名/错误类型/状态码：异常文本和请求地址里带聊天原文，不能进日志
+                            status = (error.response.status_code
+                                      if isinstance(error, httpx.HTTPStatusError) else None)
+                            if isinstance(error, TranslationError):
+                                reason = str(error)        # 自定义提示，不含原文
+                            elif isinstance(error, httpx.HTTPError):
+                                reason = ""
+                            else:
+                                reason = "返回内容格式不对，接口可能已变"
+                            log.warning("翻译失败: %s %s%s%s，暂停 %d 秒", provider, type(error).__name__,
+                                        f" HTTP {status}" if status else "", f"（{reason}）" if reason else "",
+                                        300 if limited else 30)
                     if not translated:
                         self.status_changed.emit(epoch, "翻译暂不可用，稍后自动恢复", "")
                         continue

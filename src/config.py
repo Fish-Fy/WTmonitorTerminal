@@ -1,6 +1,7 @@
 """配置加载与应用常量。"""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -10,17 +11,19 @@ import yaml
 from .i18n import tr
 
 
-def save_game_nickname(path: Path | str, nickname: str) -> None:
-    """只修改昵称字段；其他配置保留，写入失败时原文件不变。"""
+def _update_config_section(path: Path | str, section: str, values: dict[str, Any]) -> None:
+    """只改 config.yaml 中某一段的指定字段；其他配置保留，写入失败时原文件不变。"""
     import os
     import tempfile
     p = Path(path)
     raw = yaml.safe_load(p.read_text(encoding="utf-8-sig")) if p.exists() else {}
     if raw is None:
         raw = {}
-    if not isinstance(raw, dict) or not isinstance(raw.get("identity", {}), dict):
+    if not isinstance(raw, dict) or not isinstance(raw.get(section) or {}, dict):
         raise ValueError(tr("配置文件格式异常，请先检查 config.yaml"))
-    raw.setdefault("identity", {})["my_nick"] = nickname
+    if not isinstance(raw.get(section), dict):
+        raw[section] = {}
+    raw[section].update(values)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=p.parent,
@@ -31,6 +34,26 @@ def save_game_nickname(path: Path | str, nickname: str) -> None:
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def save_game_nickname(path: Path | str, nickname: str) -> None:
+    """只修改昵称字段；其他配置保留，写入失败时原文件不变。"""
+    _update_config_section(path, "identity", {"my_nick": nickname})
+
+
+def save_log_settings(path: Path | str, settings: "LogCfg") -> "LogCfg":
+    """保存日志设置（供设置界面调用）。先按 LOG_LIMITS 校正，返回实际写入的值。
+
+    写入成功后还需调用 diagnostics.apply_log_settings(返回值) 让本次运行立即生效。
+    """
+    checked = settings.clamped()
+    _update_config_section(path, "logging", {
+        "max_file_mb": checked.max_file_mb,
+        "backups": checked.backups,
+        "crash_max_mb": checked.crash_max_mb,
+        "debug": checked.debug,
+    })
+    return checked
 
 
 @dataclass
@@ -113,6 +136,38 @@ class WebCfg:
     port: int = 8321
 
 
+# 日志设置的可选范围：(最小, 最大)。设置界面直接用它做输入限制。
+LOG_LIMITS: dict[str, tuple[float, float]] = {
+    "max_file_mb": (1, 50),     # 单个日志文件大小上限（MB）
+    "backups": (1, 20),         # 每类日志保留的旧文件份数（至少 1，否则不会滚动）
+    "crash_max_mb": (1, 10),    # crash.log 大小上限（MB）
+}
+
+
+@dataclass
+class LogCfg:
+    """日志存储上限。总占用上限 = 2 × max_file_mb × (backups + 1) + 2 × crash_max_mb。"""
+    max_file_mb: float = 2
+    backups: int = 5
+    crash_max_mb: float = 1
+    debug: bool = False         # 额外记录 DEBUG（排查问题时临时打开；环境变量 WT_DEBUG=1 同效）
+
+    def clamped(self) -> "LogCfg":
+        def clamp(key, value, cast):
+            low, high = LOG_LIMITS[key]
+            if not isinstance(value, (int, float)) or value != value:   # NaN 比较恒为假，会原样漏过
+                value = getattr(LogCfg, key)
+            return cast(min(max(value, low), high))
+        return LogCfg(max_file_mb=clamp("max_file_mb", self.max_file_mb, float),
+                      backups=clamp("backups", self.backups, int),
+                      crash_max_mb=clamp("crash_max_mb", self.crash_max_mb, float),
+                      debug=bool(self.debug))
+
+    @property
+    def total_limit_mb(self) -> float:
+        return 2 * self.max_file_mb * (self.backups + 1) + 2 * self.crash_max_mb
+
+
 @dataclass
 class Config:
     host: str = "127.0.0.1"
@@ -127,18 +182,64 @@ class Config:
     combat_overlay: CombatOverlayCfg = field(default_factory=CombatOverlayCfg)
     web: WebCfg = field(default_factory=WebCfg)
     data_dir: str = "data"
+    logging: LogCfg = field(default_factory=LogCfg)
+    # 读取 config.yaml 时发现的问题（解析失败、类型不对等），由启动自检写进日志。
+    load_issues: list[str] = field(default_factory=list, repr=False, compare=False)
 
 
-def _section(d: dict[str, Any], key: str) -> dict[str, Any]:
-    return d.get(key, {}) or {}
+def _section(d: dict[str, Any], key: str, issues: list[str]) -> dict[str, Any]:
+    value = d.get(key) or {}
+    if not isinstance(value, dict):
+        issues.append(f"{key} 应该是一组设置，实际是 {type(value).__name__}，已整段使用默认值")
+        return {}
+    return value
 
 
-def _num(d: dict[str, Any], key: str, default, cast):
-    """容错取数: 缺失或类型不对都回默认, 不让一份手改坏的 yaml 把程序带崩。"""
-    try:
-        return cast(d[key])
-    except (KeyError, TypeError, ValueError):
+def _num(d: dict[str, Any], key: str, default, cast, issues: list[str] | None = None, where: str = ""):
+    """容错取数: 缺失或类型不对都回默认, 不让一份手改坏的 yaml 把程序带崩。类型不对时记入 issues。"""
+    if key not in d or d[key] is None:
         return cast(default)
+    try:
+        value = cast(d[key])
+        # YAML 的 .inf / .nan 是合法浮点数：int() 会抛 OverflowError，float 则一路传到计算里
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("not finite")
+        return value
+    except (TypeError, ValueError, OverflowError):
+        if issues is not None:
+            issues.append(f"{where}{key} 的值 {d[key]!r} 无效，已使用默认值 {default}")
+        return cast(default)
+
+
+def _flag(d: dict[str, Any], key: str, default: bool, issues: list[str], where: str = "") -> bool:
+    """开关值：接受 true/false、yes/no、on/off、1/0；其他写法记入 issues 并用默认值。"""
+    value = d.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("true", "yes", "on", "1"):
+        return True
+    if text in ("false", "no", "off", "0"):
+        return False
+    issues.append(f"{where}{key} 的值 {value!r} 不是开关值，已使用默认值 {default}")
+    return default
+
+
+def _log_settings(d: dict[str, Any], issues: list[str]) -> LogCfg:
+    dft = LogCfg()
+    raw = LogCfg(max_file_mb=_num(d, "max_file_mb", dft.max_file_mb, float, issues, "logging."),
+                 backups=_num(d, "backups", dft.backups, int, issues, "logging."),
+                 crash_max_mb=_num(d, "crash_max_mb", dft.crash_max_mb, float, issues, "logging."),
+                 debug=_flag(d, "debug", dft.debug, issues, "logging."))
+    checked = raw.clamped()
+    for key in LOG_LIMITS:
+        if getattr(checked, key) != getattr(raw, key):
+            low, high = LOG_LIMITS[key]
+            issues.append(f"logging.{key} 的值 {getattr(raw, key)} 超出范围 {low}–{high}，"
+                          f"已改用 {getattr(checked, key)}")
+    return checked
 
 
 def _names(d: dict[str, Any], key: str, default):
@@ -152,68 +253,82 @@ def _names(d: dict[str, Any], key: str, default):
 
 def load_config(path: Path | str) -> Config:
     raw: dict[str, Any] = {}
+    issues: list[str] = []
     p = Path(path)
     if p.exists():
         try:
-            with open(p, "r", encoding="utf-8") as f:
+            with open(p, "r", encoding="utf-8-sig") as f:
                 raw = yaml.safe_load(f) or {}
-        except Exception:
+        except Exception as error:
+            issues.append(f"解析失败，全部使用默认值：{error}")
             raw = {}
     if not isinstance(raw, dict):
+        issues.append(f"解析失败，文件内容不是一组设置（{type(raw).__name__}），全部使用默认值")
         raw = {}
 
-    po = _section(raw, "poll")
-    se = _section(raw, "session")
-    rp = _section(raw, "replay")
-    idn = _section(raw, "identity")
-    al = _section(raw, "alerts")
-    at = _section(raw, "attitude")
-    co = _section(raw, "combat_overlay")
-    web = _section(raw, "web")
+    po = _section(raw, "poll", issues)
+    se = _section(raw, "session", issues)
+    rp = _section(raw, "replay", issues)
+    idn = _section(raw, "identity", issues)
+    al = _section(raw, "alerts", issues)
+    at = _section(raw, "attitude", issues)
+    co = _section(raw, "combat_overlay", issues)
+    web = _section(raw, "web", issues)
+    lg = _section(raw, "logging", issues)
     dft = Config()
-    return Config(
+
+    def num(d, key, default, cast, where=""):
+        return _num(d, key, default, cast, issues, where)
+
+    config = Config(
         host=str(raw.get("host", dft.host)),
-        port=_num(raw, "port", dft.port, int),
+        port=num(raw, "port", dft.port, int),
         config_blk_path=str(raw.get("config_blk_path", "") or ""),
         poll=PollCfg(
-            state=_num(po, "state", dft.poll.state, int),
-            map_img=_num(po, "map_img", dft.poll.map_img, int),
-            mission=_num(po, "mission", dft.poll.mission, int),
-            mission_idle=_num(po, "mission_idle", dft.poll.mission_idle, float),
-            indicators=_num(po, "indicators", dft.poll.indicators, float),
+            state=num(po, "state", dft.poll.state, int, "poll."),
+            map_img=num(po, "map_img", dft.poll.map_img, int, "poll."),
+            mission=num(po, "mission", dft.poll.mission, int, "poll."),
+            mission_idle=num(po, "mission_idle", dft.poll.mission_idle, float, "poll."),
+            indicators=num(po, "indicators", dft.poll.indicators, float, "poll."),
         ),
-        session=SessionCfg(state_timeout=_num(se, "state_timeout", dft.session.state_timeout, float)),
+        session=SessionCfg(state_timeout=num(se, "state_timeout", dft.session.state_timeout, float, "session.")),
         replay=ReplayCfg(enabled=bool(rp.get("enabled", dft.replay.enabled))),
         identity=IdentityCfg(my_nick=str(idn.get("my_nick", "") or "").strip()),
         alerts=AlertCfg(
             enabled=bool(al.get("enabled", dft.alerts.enabled)),
-            low_fuel_kg=_num(al, "low_fuel_kg", dft.alerts.low_fuel_kg, float),
-            stall_aoa_deg=_num(al, "stall_aoa_deg", dft.alerts.stall_aoa_deg, float),
-            aoa_hysteresis=_num(al, "aoa_hysteresis", dft.alerts.aoa_hysteresis, float),
+            low_fuel_kg=num(al, "low_fuel_kg", dft.alerts.low_fuel_kg, float, "alerts."),
+            stall_aoa_deg=num(al, "stall_aoa_deg", dft.alerts.stall_aoa_deg, float, "alerts."),
+            aoa_hysteresis=num(al, "aoa_hysteresis", dft.alerts.aoa_hysteresis, float, "alerts."),
             sound_file=str(al.get("sound_file", dft.alerts.sound_file) or ""),
-            nearby_radius=_num(al, "nearby_radius", dft.alerts.nearby_radius, float),
-            nearby_count=_num(al, "nearby_count", dft.alerts.nearby_count, int),
-            nearby_window=_num(al, "nearby_window", dft.alerts.nearby_window, float),
-            rampage_gap=_num(al, "rampage_gap", dft.alerts.rampage_gap, float),
-            rampage_count=_num(al, "rampage_count", dft.alerts.rampage_count, int),
+            nearby_radius=num(al, "nearby_radius", dft.alerts.nearby_radius, float, "alerts."),
+            nearby_count=num(al, "nearby_count", dft.alerts.nearby_count, int, "alerts."),
+            nearby_window=num(al, "nearby_window", dft.alerts.nearby_window, float, "alerts."),
+            rampage_gap=num(al, "rampage_gap", dft.alerts.rampage_gap, float, "alerts."),
+            rampage_count=num(al, "rampage_count", dft.alerts.rampage_count, int, "alerts."),
         ),
         combat_overlay=CombatOverlayCfg(
             enabled=bool(co.get("enabled", dft.combat_overlay.enabled)),
-            x=_num(co, "x", dft.combat_overlay.x, int),
-            y=_num(co, "y", dft.combat_overlay.y, int),
-            ttl=_num(co, "ttl", dft.combat_overlay.ttl, float),
-            max_rows=_num(co, "max_rows", dft.combat_overlay.max_rows, int),
+            x=num(co, "x", dft.combat_overlay.x, int, "combat_overlay."),
+            y=num(co, "y", dft.combat_overlay.y, int, "combat_overlay."),
+            ttl=num(co, "ttl", dft.combat_overlay.ttl, float, "combat_overlay."),
+            max_rows=num(co, "max_rows", dft.combat_overlay.max_rows, int, "combat_overlay."),
         ),
         attitude=AttitudeCfg(
             invert_pitch=bool(at.get("invert_pitch", dft.attitude.invert_pitch)),
             invert_roll=bool(at.get("invert_roll", dft.attitude.invert_roll)),
-            size=_num(at, "size", dft.attitude.size, int),
-            smooth_tau=_num(at, "smooth_tau", dft.attitude.smooth_tau, float),
-            stale_after=_num(at, "stale_after", dft.attitude.stale_after, float),
+            size=num(at, "size", dft.attitude.size, int, "attitude."),
+            smooth_tau=num(at, "smooth_tau", dft.attitude.smooth_tau, float, "attitude."),
+            stale_after=num(at, "stale_after", dft.attitude.stale_after, float, "attitude."),
             show=_names(at, "show", dft.attitude.show),
         ),
         data_dir=str(raw.get("data_dir", dft.data_dir) or dft.data_dir),
         web=WebCfg(enabled=bool(web.get("enabled", dft.web.enabled)),
                    host=str(web.get("host", dft.web.host) or dft.web.host),
-                   port=max(0, min(65535, _num(web, "port", dft.web.port, int)))),
+                   port=max(0, min(65535, num(web, "port", dft.web.port, int, "web.")))),
+        logging=_log_settings(lg, issues),
+        load_issues=issues,
     )
+    if not 1 <= config.port <= 65535:
+        issues.append(f"port 的值 {config.port} 超出范围，已使用默认值 {dft.port}")
+        config.port = dft.port
+    return config

@@ -24,3 +24,6 @@ __pycache__/
 /release/
 /output/
 /out/
+/logs/
+/.instances/
+/heatmaps/

@@ -9,6 +9,7 @@ import os
 from stat import S_ISREG
 import tempfile
 import threading
+import time
 import uuid
 import zlib
 from concurrent.futures import CancelledError
@@ -157,6 +158,8 @@ def _store_matched_base(data_root, base, img_bytes, fp, matches):
         if sources:
             try:
                 _merge_into(data_root, keep, sources)
+            except MetaUnavailable as error:
+                log.warning("%s，暂不合并 %s，下次换图或刷新地图库时重试", error, sources)
             except (OSError, ValueError, TypeError):
                 log.exception("自动合并失败，保留来源数据并继续使用已命名底图: %s", sources)
         _upgrade_base(keep_path, img_bytes)
@@ -203,8 +206,15 @@ def meta_path(data_root: Path, scene: str | None) -> Path:
     return scene_path(data_root, scene) / "meta.json"
 
 
+class MetaUnavailable(OSError):
+    """meta.json 存在但暂时读不出来（被占用、无权限、磁盘错误）。此时绝不能当空白覆盖。"""
+
+
 def read_meta(data_root: Path, scene: str | None) -> dict:
-    """读元数据; 缺失/损坏一律当空 dict(不抛)。**只读，不建目录。**"""
+    """读元数据，只用于**显示和判断**; 缺失/损坏一律当空 dict(不抛)。**只读，不建目录。**
+
+    要在读出的内容上修改再写回时，必须改用 read_meta_checked()。
+    """
     try:
         raw = json.loads(meta_path(data_root, scene).read_text(encoding="utf-8-sig"))
         return raw if isinstance(raw, dict) else {}
@@ -212,26 +222,73 @@ def read_meta(data_root: Path, scene: str | None) -> dict:
         return {}
 
 
+def read_meta_checked(data_root: Path, scene: str | None) -> dict:
+    """读-改-写专用：文件不存在 ⇒ {}；暂时读不出 ⇒ 抛 MetaUnavailable；
+    内容确实损坏 ⇒ 原文件备份到 maps/.corrupt/ 后返回 {}（之后可以安全重建）。
+
+    以前一律当空 dict，结果一次读失败就把别名、人工命名、手动分类、任务布局整个覆盖掉。
+    """
+    path = meta_path(data_root, scene)
+    try:
+        payload = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError as error:
+        raise MetaUnavailable(f"无法读取 {path.parent.name}/meta.json：{error}") from error
+    try:
+        raw = json.loads(payload.decode("utf-8-sig"))
+        if isinstance(raw, dict):
+            return raw
+        problem = f"内容不是对象（{type(raw).__name__}）"
+    except (UnicodeDecodeError, ValueError) as error:
+        problem = str(error)
+    backup = (path.parents[1] / ".corrupt"
+              / f"{path.parent.name}-meta-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}.json")
+    try:
+        atomic_write(backup, payload)
+    except OSError as error:
+        raise MetaUnavailable(f"{path.parent.name}/meta.json 已损坏且无法备份：{error}") from error
+    log.warning("地图 %s 的 meta.json 已损坏（%s），原文件已备份到 %s，将重建", path.parent.name, problem, backup)
+    return {}
+
+
 @synchronized
-def write_meta(data_root: Path, scene: str | None, patch: dict) -> None:
-    """合并写入元数据(读-改-写); 失败静默 —— 元数据丢了不该影响对局。"""
-    m = read_meta(data_root, scene)
+def write_meta(data_root: Path, scene: str | None, patch: dict) -> bool:
+    """合并写入元数据(读-改-写)。读不出原文件时**放弃这次写入**而不是覆盖；返回是否写成。
+
+    失败只记日志 —— 元数据没写上不该影响对局，下次触发时会再写。
+    """
+    try:
+        m = read_meta_checked(data_root, scene)
+    except MetaUnavailable as error:
+        log.warning("%s，本次不修改（%s）", error, ", ".join(sorted(patch or {})))
+        return False
     m.update(patch or {})
+    return _store_meta(data_root, scene, m)
+
+
+def _store_meta(data_root: Path, scene: str | None, meta: dict) -> bool:
+    """整份写入已经用 read_meta_checked 读出并修改过的元数据。"""
     p = meta_path(data_root, scene)
     try:
-        atomic_write(p, json.dumps(m, ensure_ascii=False, indent=2).encode("utf-8"))
-    except OSError:
-        pass
+        atomic_write(p, json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"))
+        return True
+    except OSError as error:
+        log.warning("写入 %s/meta.json 失败：%s", p.parent.name, error)
+        return False
+
+
+def _kinds_of(meta: dict) -> list[str]:
+    ks = meta.get("kinds")
+    if isinstance(ks, list):
+        return [str(k) for k in ks if str(k) in ("ground", "air", "naval")]
+    k = str(meta.get("kind") or "")
+    return [k] if k in ("ground", "air", "naval") else []
 
 
 def map_kinds(data_root: Path, scene: str) -> list[str]:
     """地图分类；兼容旧累加标签及单值 kind。两用仍可手动设置。"""
-    m = read_meta(data_root, scene)
-    ks = m.get("kinds")
-    if isinstance(ks, list):
-        return [str(k) for k in ks if str(k) in ("ground", "air", "naval")]
-    k = str(m.get("kind") or "")
-    return [k] if k in ("ground", "air", "naval") else []
+    return _kinds_of(read_meta(data_root, scene))
 
 
 def map_kind(data_root: Path, scene: str) -> str:
@@ -240,16 +297,23 @@ def map_kind(data_root: Path, scene: str) -> str:
     return ks[0] if ks else "unknown"
 
 
+@synchronized
 def add_map_kind(data_root: Path, scene: str, kind: str) -> list[str]:
     """自动判定: 把 kind **累加**进标签。手工标记过的图不再被自动改写。"""
     if kind not in ("ground", "air", "naval"):
         return map_kinds(data_root, scene)
-    if read_meta(data_root, scene).get("manual"):
+    try:
+        meta = read_meta_checked(data_root, scene)
+    except MetaUnavailable as error:
+        log.warning("%s，暂不更新分类", error)
         return map_kinds(data_root, scene)
-    ks = map_kinds(data_root, scene)
+    ks = _kinds_of(meta)
+    if meta.get("manual"):
+        return ks
     if kind not in ks:
         ks.append(kind)
-        write_meta(data_root, scene, {"kinds": ks})
+        meta["kinds"] = ks
+        _store_meta(data_root, scene, meta)
     return ks
 
 
@@ -261,6 +325,7 @@ def set_map_kind(data_root: Path, scene: str, kind: str) -> None:
     saved = read_meta(data_root, scene)
     if saved.get("kinds") != kinds or not saved.get("manual"):
         raise OSError(tr("地图分类未能保存，请检查数据目录是否可写"))
+    log.info("手动设置地图分类：%s → %s", scene, "/".join(kinds) or "未分类")
 
 
 @synchronized
@@ -268,13 +333,18 @@ def remember_auto_kind(data_root: Path, scene: str, kind: str) -> None:
     """跑道判定替换旧自动标签；手动优先，已证实的跑道不因缺帧降级。"""
     if kind not in ("ground", "air") or not map_cache_path(data_root, scene).is_file():
         return
-    meta = read_meta(data_root, scene)
+    try:
+        meta = read_meta_checked(data_root, scene)
+    except MetaUnavailable as error:
+        log.warning("%s，暂不更新分类", error)
+        return
     if meta.get("manual"):
         return
-    if meta.get("kind_rule") == KIND_RULE and "air" in map_kinds(data_root, scene):
+    if meta.get("kind_rule") == KIND_RULE and "air" in _kinds_of(meta):
         kind = "air"
     if meta.get("kind_rule") != KIND_RULE or meta.get("kinds") != [kind]:
-        write_meta(data_root, scene, {"kinds": [kind], "kind_rule": KIND_RULE})
+        meta.update(kinds=[kind], kind_rule=KIND_RULE)
+        _store_meta(data_root, scene, meta)
 
 
 def file_fingerprint(path: Path, chunk: int = 1 << 20) -> str:
@@ -504,6 +574,7 @@ def remove_library_map(data_root: Path, name: str) -> Path:
     except OSError:
         folder.rmdir()
         raise
+    log.info("地图「%s」已移出地图库，可恢复副本：%s", name, destination)
     return destination
 
 
@@ -533,7 +604,7 @@ def rename_map_data(data_root: Path, old: str, new: str) -> None:
         record["scene"] = new
     meta_file = src / "meta.json"
     original_meta = meta_file.read_bytes() if meta_file.is_file() else None
-    meta = read_meta(data_root, old)
+    meta = read_meta_checked(data_root, old)      # 读不出就放弃改名，不能带着空白元数据搬家
     aliases = {value for value in meta.get("aliases", []) if isinstance(value, str)}
     meta.update(user_named=True, aliases=sorted((aliases | {old}) - {new}))
     created = []
@@ -563,6 +634,7 @@ def rename_map_data(data_root: Path, old: str, new: str) -> None:
         for path in created:
             path.unlink(missing_ok=True)
         raise
+    log.info("地图改名：%s → %s", old, new)
     for path in (old_sf, old_kf):
         try:
             path.unlink(missing_ok=True)
@@ -575,16 +647,19 @@ def _merge_into(data_root: Path, keep: str, sources: list[str]) -> list[str]:
     if not all(_removable_cache_dir(data_root, name) for name in sources):
         raise ValueError("重复目录含额外文件，跳过自动合并")
     schemes = _scheme_records(data_root, keep)
-    meta = read_meta(data_root, keep)
+    scheme_count = len(schemes)
+    # 读不出任何一方的元数据都放弃合并（MetaUnavailable 是 OSError，调用方会记日志并保留来源）。
+    meta = read_meta_checked(data_root, keep)
     layouts = {str(layout["id"]): layout for layout in meta.get("public_layouts", [])
                if isinstance(layout, dict) and "id" in layout}
     aliases = set(meta.get("aliases", []))
-    kinds = set(map_kinds(data_root, keep))
+    kinds = set(_kinds_of(meta))
     manual = bool(meta.get("manual"))
     # 保留原始文本行，不截断历史；重复运行也不会把相同行重复追加。
     kill_path = data_root / "killlines" / f"{keep}.jsonl"
     kill_rows = kill_path.read_text(encoding="utf-8-sig").splitlines() if kill_path.is_file() else []
     kill_seen = set(kill_rows)
+    kill_count = len(kill_rows)
     for other in sources:
         for record in _scheme_records(data_root, other):
             record = dict(record)
@@ -604,7 +679,7 @@ def _merge_into(data_root: Path, keep: str, sources: list[str]) -> list[str]:
             record["scene"] = keep
             record["name"] = f"{record.get('name', '未命名方案')}（来自 {other}）"
             schemes.append(record)
-        other_meta = read_meta(data_root, other)
+        other_meta = read_meta_checked(data_root, other)
         for layout in other_meta.get("public_layouts", []):
             if not isinstance(layout, dict) or "id" not in layout:
                 continue
@@ -617,7 +692,7 @@ def _merge_into(data_root: Path, keep: str, sources: list[str]) -> list[str]:
         aliases.update(other_meta.get("aliases", []))
         aliases.add(other)
         if not manual:
-            other_kinds = set(map_kinds(data_root, other))
+            other_kinds = set(_kinds_of(other_meta))
             if other_meta.get("manual"):
                 kinds = other_kinds
                 manual = True
@@ -661,6 +736,9 @@ def _merge_into(data_root: Path, keep: str, sources: list[str]) -> list[str]:
         _scheme_path(data_root, other).unlink(missing_ok=True)
         (data_root / "killlines" / f"{other}.jsonl").unlink(missing_ok=True)
         removed.append(other)
+    log.info("合并重复地图：保留「%s」，并入 %s（迁入方案 %d 个、击杀记录 %d 行）",
+             keep, "、".join(f"「{name}」" for name in removed), len(schemes) - scheme_count,
+             len(kill_rows) - kill_count)
     return removed
 
 
@@ -671,6 +749,8 @@ def _upgrade_base(path: Path, data: bytes) -> None:
             and incoming.size[0] * incoming.size[1] > current.size[0] * current.size[1]):
         atomic_write(path, data)
         path.with_name("thumb.png").unlink(missing_ok=True)
+        log.info("地图「%s」底图升级为更高清版本：%dx%d → %dx%d", path.parent.name,
+                 *current.size, *incoming.size)
 
 
 def matching_pairs(snapshot: tuple, cancel=None) -> dict[str, set[str]]:
@@ -733,6 +813,8 @@ def _merge_groups(data_root, groups):
         try:
             removed = _merge_into(data_root, keep, drop)
             merged.append((keep, removed))
+        except MetaUnavailable as error:
+            log.warning("%s，暂不合并 %s，下次刷新地图库时重试", error, names)
         except (OSError, ValueError, TypeError):
             log.exception("合并失败，保留来源数据: %s", names)
     return merged
@@ -762,6 +844,7 @@ def _maintain_snapshot(data_root, snapshot, neighbors):
         try:
             _remove_cache_dir(data_root, directory.name)
             removed.append(directory.name)
+            log.info("清理无底图的地图目录：%s（独立保存的方案不受影响）", directory.name)
         except (OSError, ValueError):
             log.warning("无法清理无底图缓存目录，保留数据: %s", directory, exc_info=True)
     return {"merged": merged, "removed": removed}
