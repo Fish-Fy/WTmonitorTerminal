@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 log = logging.getLogger(__name__)
 
@@ -26,16 +26,26 @@ def _bad(key: str, value) -> None:
     log.warning("map_info.json 字段 %s 的值 %r 无效，已使用默认值", key, value)
 
 
+def _finite_pair(value) -> tuple[float, float] | None:
+    """只接受真正的二元数值数组；字符串、布尔、伪数组一律当坏值。"""
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    if any(isinstance(item, bool) or not isinstance(item, (int, float)) for item in value):
+        return None
+    try:
+        x, y = float(value[0]), float(value[1])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return (x, y) if math.isfinite(x) and math.isfinite(y) else None
+
+
 def _pair(d: dict, key: str, default: tuple[float, float]) -> tuple[float, float]:
     value = d.get(key)
     if value is None:
         return default
-    try:
-        x, y = float(value[0]), float(value[1])
-        if math.isfinite(x) and math.isfinite(y):
-            return (x, y)
-    except (TypeError, ValueError, IndexError, KeyError, OverflowError):
-        pass
+    pair = _finite_pair(value)
+    if pair is not None:
+        return pair
     _bad(key, value)
     return default
 
@@ -79,6 +89,19 @@ class MapInfo:
     map_max: tuple[float, float] = (2048.0, 2048.0)
     hud_type: int = 0
     map_generation: int = 0
+    # 解析时缺失的原点与真实零原点必须区分，直接构造的对象沿用默认原点。
+    _has_origin: bool = field(default=True, repr=False)
+
+    @property
+    def scene_geometry_available(self) -> bool:
+        """场景关键几何（grid_zero / grid_size）是否可用于场景名、换图和入库。
+
+        与 valid 相互独立：valid 仍表示是否在对局里；几何损坏时只是不能据此换图，
+        不能拿 (0, 0) 之类的默认值去生成伪场景名。
+        """
+        size = _finite_pair(self.grid_size)
+        return (self._has_origin and _finite_pair(self.grid_zero) is not None
+                and size is not None and min(size) > 0)
 
     @classmethod
     def from_dict(cls, d: dict) -> "MapInfo":
@@ -88,10 +111,18 @@ class MapInfo:
             log.warning("map_info.json 不是 JSON 对象（%s），按无效地图处理", type(d).__name__)
             return cls()
         dft = cls()
+        valid = _flag(d, "valid")
+        origin = _finite_pair(d.get("grid_zero"))
+        size = _finite_pair(d.get("grid_size"))
+        if valid and origin is None:
+            _bad("grid_zero", d.get("grid_zero"))
+        if valid and (size is None or min(size) <= 0):
+            _bad("grid_size", d.get("grid_size"))
         return cls(
-            valid=_flag(d, "valid"),
-            grid_zero=_pair(d, "grid_zero", (0.0, 0.0)),
-            grid_size=_pair(d, "grid_size", (0.0, 0.0)),
+            valid=valid,
+            grid_zero=origin or dft.grid_zero,
+            grid_size=size or dft.grid_size,
+            _has_origin=origin is not None,
             grid_steps=_pair(d, "grid_steps", (0.0, 0.0)),
             map_min=_pair(d, "map_min", (0.0, 0.0)),
             map_max=_pair(d, "map_max", (0.0, 0.0)),

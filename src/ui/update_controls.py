@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from ..i18n import tr
 from .. import diagnostics, updater
+from ..update_finish import EXIT_OTHER_INSTANCES
 
 log = logging.getLogger("wt.update")
 
@@ -252,7 +253,11 @@ class UpdateButton(QPushButton):
                 log.warning("新版本没有接手安装 %s（%s）", self.release.tag,
                             f"已退出，退出码 {exit_code}" if exit_code is not None else "超时")
                 self._idle()
-                self._message(tr("更新器未能启动。请稍后重试，或手动下载更新。"), links=True)
+                if exit_code == EXIT_OTHER_INSTANCES:
+                    # 旧窗口保持打开，work 也留着，关掉同目录其他终端后可直接重试。
+                    self._message(tr("同一文件夹里还有其他终端在运行，请先关闭它们再重试更新。"))
+                else:
+                    self._message(tr("更新器未能启动。请稍后重试，或手动下载更新。"), links=True)
             return
         while True:
             try:

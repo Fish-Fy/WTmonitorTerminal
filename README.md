@@ -22,7 +22,7 @@ Windows 桌面战术面板，汇总 War Thunder 本地 `127.0.0.1:8111` 接口�
 - 实时战术地图、轨迹、出生点和占领区显示。
 - 陆战历史热力图可在「地图显示」或「地图库」中叠加，支持调整透明度、对比度和红蓝强度。
 - 陆战剩余时间根据双方已识别名单和地图可见单位估算。
-- 「诊断」可复制脱敏报告。终端打不开时，可运行完整便携包中的 诊断.cmd。
+- 「诊断」可复制脱敏报告。终端打不开时，可查看 `logs` 文件夹中的日志，确认不含隐私信息后再分享。
 - 空战实时地图支持中键设置终端火控点，显示水平距离和航迹角差。
 - 地图缓存、地图库管理、人工命名和重复底图整理。
 - 实战地图可按实际网格和距离固定裁切。地图库可预览已收录的任务范围。
@@ -111,7 +111,7 @@ Existing portable installations can use Check for Updates. Starting with v1.1.6,
 - Live tactical map with movement trails, spawn points, and capture zones.
 - Historical ground battle heatmaps with opacity, contrast, and red and blue intensity controls in Map Display and Map Library.
 - Ground battle time estimates based on the detected rosters and units visible on the map.
-- Diagnostics can copy a redacted report. If the app cannot open, run 诊断.cmd in the full portable package.
+- Diagnostics can copy a redacted report. If the app cannot open, check the logs in the `logs` folder and share them after confirming they contain no private information.
 - Middle-click the live air map to place a terminal fire-control marker with distance and ground-track deviation.
 - Map caching and library management, including manual map naming and duplicate map cleanup.
 - Fixed Crop uses the live map's grid and distance scale. The map library can preview known mission boundaries.

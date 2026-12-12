@@ -667,6 +667,7 @@ MESSAGES = {
     "无法启动更新器。": "Could not start the updater.",
     "准备重启…": "Preparing to restart…",
     "更新器未能启动。请稍后重试，或手动下载更新。": "The updater could not start. Try again later or download the update manually.",
+    "同一文件夹里还有其他终端在运行，请先关闭它们再重试更新。": "Other terminals in the same folder are still running. Close them and retry the update.",
     "下载 {0}%": "Downloading {0}%",
     "正在验证…": "Verifying…",
     "{0} 已是最新版。": "{0} is up to date.",

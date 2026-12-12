@@ -5,9 +5,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import httpx
@@ -61,11 +63,23 @@ def report_poll_error(endpoint: str, error: BaseException) -> None:
 
 
 def _pseudo_scene(mi: MapInfo) -> str | None:
-    if not mi.valid:
+    # 几何缺损/坏值时不生成伪名：默认 (0, 0) 不是一张可换图、可入库的地图。
+    if not mi.valid or not mi.scene_geometry_available:
         return None
     sig = ",".join(_quantize(v) for v in (*mi.grid_zero, *mi.grid_size))
     h = hashlib.md5(sig.encode()).hexdigest()[:8]
     return f"map_{h}"
+
+
+def _map_generation(value) -> int | None:
+    """map_generation 只接受有限数值；坏值当作未知，不能让轮询抛异常。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+        return int(number) if math.isfinite(number) and number.is_integer() else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _quantize(v: float) -> str:
@@ -210,6 +224,7 @@ class Poller(QThread):
         have_img = False
         map_ready = False                  # 对象必须归属到已确认的底图，换图下载失败时先等
         mi_raw: dict[str, Any] = {}
+        mi = MapInfo()                     # 本轮 /map_info 解析结果；取不到时保持无效默认值
         last_vehicle_type = ""
         # /hudmsg 是双游标增量接口(裸 GET 返回 400)
         last_evt_id = self.resume_evt_id
@@ -298,6 +313,7 @@ class Poller(QThread):
                         have_img = False       # 掉线/重开后底图与 gen 都不能信, 下一轮重新取
                         map_ready = False
                         mi_raw = {}
+                        mi = MapInfo()
                         last_gen = None
                         seen_huds.clear()
                         checked_map_raw = None
@@ -332,35 +348,36 @@ class Poller(QThread):
                     map_ready = False
                     try:
                         # 双图模式下，上一帧末尾复核过的几何可作为下一帧的起点。
-                        mi_raw = (checked_map_raw if checked_map_raw is not None
-                                  and now - checked_map_at <= period_objs else await client.fetch_map_info())
+                        raw = (checked_map_raw if checked_map_raw is not None
+                               and now - checked_map_at <= period_objs else await client.fetch_map_info())
                         checked_map_raw = None
-                        mi = MapInfo.from_dict(mi_raw)
+                        mi_raw = raw if isinstance(raw, dict) else {}
+                        mi = MapInfo.from_dict(raw)
                         # 每轮都报 valid: 主窗口要判断"持续 false 多久"才能区分真离开与瞬时抖动
                         self.battle_state_changed.emit(bool(mi.valid))
-                        if mi.valid and mi != last_map_info:
+                        sig = _pseudo_scene(mi)
+                        scene_ready = sig is not None
+                        if scene_ready and mi != last_map_info:
                             last_map_info = mi
                             self.map_info_changed.emit(mi)
-                        gen_raw = mi_raw.get("map_generation")
-                        gen = int(gen_raw) if isinstance(gen_raw, (int, float)) else None
                         # 几何签名变化 = 空中大图 ↔ 地面小图 换了张图, gen 不变也得重取(修 K-4)
-                        sig = _pseudo_scene(mi) if mi.valid else None
+                        gen = _map_generation(mi_raw.get("map_generation"))
                         view = (mi.hud_type, map_geometry(mi))
                         sig_changed = last_sig is not None and (sig != last_sig or view != last_view)
                         map_key = (sig, gen, view)
-                        if mi.valid and pending_map != map_key:
+                        if scene_ready and pending_map != map_key:
                             pending_map = None
                             recheck_image_at = None
                         if not mi.valid:
                             have_img = False
                             seen_huds.clear()
-                        elif mi.hud_type in HUD_MAP:
+                        elif scene_ready and mi.hud_type in HUD_MAP:
                             seen_huds.add(mi.hud_type)
-                        recheck = mi.valid and recheck_image_at is not None and now >= recheck_image_at
+                        recheck = scene_ready and recheck_image_at is not None and now >= recheck_image_at
                         if recheck:
                             recheck_image_at = now + _SAME_IMAGE_RECHECK_SEC
-                        if mi.valid and (recheck or map_img_due(last_gen, gen, have_img,
-                                                               sig_changed=sig_changed)):
+                        if scene_ready and (recheck or map_img_due(last_gen, gen, have_img,
+                                                                  sig_changed=sig_changed)):
                             data = await client.fetch_map_img_bytes(gen)
                             if data:
                                 img = QImage()
@@ -376,9 +393,9 @@ class Poller(QThread):
                                                   and now - same_image_since >= _SAME_IMAGE_GRACE_SEC)
                                     if not same_base or reuse_base:
                                         # 同一几何可能有多套底图，底图与方案跟随缓存确认的实际目录名。
-                                        cache_started = time.monotonic()
+                                        cache_started = perf_counter()
                                         actual = ensure_base_cache(self.data_root, sig, data).parent.name
-                                        cache_ms = (time.monotonic() - cache_started) * 1000
+                                        cache_ms = (perf_counter() - cache_started) * 1000
                                         log.info("底图切换：%s（hud=%s, gen=%s）", actual, mi.hud_type, gen)
                                         if cache_ms > _SLOW_MAP_CACHE_MS:
                                             # 期间轮询暂停、地图库锁被占用（界面上依赖该锁的操作也会等）
@@ -399,12 +416,12 @@ class Poller(QThread):
                                                 img.width(), img.height())
                                     # 无法载入底图时，地图库只显示网格。
                                     # 失败只记日志，禁止为了记拒绝原因创建无底图目录。
-                        map_ready = bool(mi.valid and have_img and last_sig == sig
+                        map_ready = bool(scene_ready and have_img and last_sig == sig
                                          and last_gen == gen and last_view == view)
                     except Exception as error:
                         report_poll_error("/map_info.json + /map.img", error)
 
-                if mi_raw.get("valid") and vehicle_type:
+                if mi.valid and vehicle_type:
                     self.vehicle_type_observed.emit(vehicle_type)
                     if vehicle_type != last_vehicle_type:
                         last_vehicle_type = vehicle_type
@@ -421,9 +438,10 @@ class Poller(QThread):
                         if objs and not checked:
                             after_raw = await client.fetch_map_info()
                             after = MapInfo.from_dict(after_raw)
-                            checked = (after.valid and after.hud_type == mi.hud_type
+                            checked = (_pseudo_scene(after) == sig
+                                       and after.hud_type == mi.hud_type
                                        and after.map_generation == mi.map_generation
-                                       and _pseudo_scene(after) == sig and map_geometry(after) == view[1])
+                                       and map_geometry(after) == view[1])
                             if checked:
                                 checked_map_raw = after_raw
                                 checked_map_at = now
@@ -500,7 +518,7 @@ class Poller(QThread):
                 if chat_revision != self.chat_revision:
                     chat_revision = self.chat_revision
                 if (not self._stop.is_set() and now >= next_chat
-                        and mi_raw.get("valid") and last_mission_status in ("running", "in_progress")):
+                        and mi.valid and last_mission_status in ("running", "in_progress")):
                     next_chat = now + 1.0
                     try:
                         messages = parse_chat(await client.fetch_gamechat(chat_cursor))

@@ -37,13 +37,13 @@ def child_env(local: Path) -> dict:
 
 # 子进程：初始化日志 + 登记实例，打印结果后等 stdin 关闭再退出（相当于一个运行中的终端）
 HOLDER = textwrap.dedent("""
-    import sys
+    import os, sys
     from pathlib import Path
     from src import diagnostics
     root = Path(sys.argv[1])
     diagnostics.setup_logging(root)
     ok = diagnostics.register_instance(root)
-    print("registered" if ok else "refused", diagnostics.is_secondary_instance(), flush=True)
+    print("registered" if ok else "refused", os.getpid(), diagnostics.is_secondary_instance(), flush=True)
     sys.stdin.read()
 """)
 
@@ -401,12 +401,111 @@ def test_update_window_order() -> None:
     check(update_finish._show_progress(Stub(), None) and called, "无窗口时仍完成安装")
 
 
+def test_update_completion(tmp: Path) -> None:
+    """即使完成标记无法落盘，也应保留已就绪的新版，或重启已恢复的旧版。"""
+    from unittest.mock import Mock, patch
+    from src import update_finish, updater
+
+    original_write = Path.write_text
+    for ready in (False, True):
+        root = tmp / f"finish-{ready}"
+        work = root / "wt-update-test"
+        stage = work / "stage"
+        stage.mkdir(parents=True)
+        for folder, contents in ((root, b"old"), (stage, b"new")):
+            for name in updater.UNITS:
+                path = folder / name
+                if name in ("_internal", "licenses"):
+                    path.mkdir()
+                    path = path / "sample"
+                path.write_bytes(contents)
+
+        def write(path, *args, **kwargs):
+            if path == work / "done":
+                raise OSError("completion marker unavailable")
+            return original_write(path, *args, **kwargs)
+
+        def launch(signal=None):
+            if signal and ready:
+                signal.touch()
+            return Mock(poll=Mock(return_value=1), returncode=1)
+
+        installer = update_finish.Installer(work, os.getpid())
+        installer.parent = Mock()
+        installer.parent.wait.return_value = True
+        with patch.object(Path, "write_text", write), patch.object(installer, "_start", side_effect=launch) as start:
+            result = installer.finish()
+        version = b"new" if ready else b"old"
+        check(result == ready and (root / updater.EXE).read_bytes() == version
+              and (root / "_internal/sample").read_bytes() == version,
+              f"完成标记写入失败，程序和运行库保持一致，ready={ready}")
+        check(start.call_count == (1 if ready else 2) and (ready or not start.call_args.args),
+              f"完成标记写入失败，按启动结果决定是否重启旧版，ready={ready}")
+
+
+def test_update_preflight(tmp: Path) -> None:
+    """使用真实实例锁验证拒绝时机，并验证关闭第二个实例后可以重试。"""
+    from src import diagnostics, update_finish
+
+    root = tmp / "preflight"
+    work = root / "wt-update-test"
+    work.mkdir(parents=True)
+    parent, line = start_holder(root, tmp / "local-parent")
+    other, _ = start_holder(root, tmp / "local-other")
+    try:
+        # Windows 虚拟环境的启动器和实际持有登记锁的 Python 进程可能使用不同 PID。
+        parent_pid = int(line.split()[1])
+        installer = update_finish.Installer(work, parent_pid)
+        try:
+            installer.begin()
+        except update_finish.OtherInstanceRunning:
+            check(not (work / "accepted").exists(), "多开拒绝时不关闭原窗口")
+        else:
+            check(False, "多开必须在通知原窗口前拒绝")
+        finally:
+            installer.close()
+        stop(other)
+        check(not diagnostics.update_in_progress(root), "拒绝后释放更新锁")
+        retry = update_finish.Installer(work, parent_pid)
+        try:
+            retry.begin()
+            check((work / "accepted").is_file(), "只剩发起更新的实例时允许重试")
+        finally:
+            retry.close()
+    finally:
+        if other.poll() is None:
+            stop(other)
+        stop(parent)
+
+
+def test_map_inputs(tmp: Path) -> None:
+    from types import SimpleNamespace
+    from src.agent import mapstatics
+    from src.agent.mapinfo import MapInfo
+    from src.agent.poller import _pseudo_scene
+
+    frame = {"valid": True, "grid_zero": [0, 0], "grid_size": [4096, 4096]}
+    expected = _pseudo_scene(MapInfo(valid=True, grid_size=(4096, 4096)))
+    check(expected and _pseudo_scene(MapInfo.from_dict(frame)) == expected, "零原点保持原有场景名")
+    for field, value in (("grid_zero", None), ("grid_zero", ["bad", 0]), ("grid_size", [0, 1]),
+                         ("grid_size", [float("nan"), 1]), ("grid_size", [True, 2]), ("grid_size", "12")):
+        info = MapInfo.from_dict({**frame, field: value})
+        check(info.valid and _pseudo_scene(info) is None, f"无效几何跳过场景识别，保留对局状态 {field}={value}")
+
+    objects = [SimpleNamespace(is_player=True, x=0.4, y=0.6)]
+    for folder in ("data-a", "data-b"):
+        root = tmp / folder
+        check(mapstatics.remember(root, "map_test", objects)
+              and mapstatics.records_for(root, "map_test"), f"同名场景独立保存到 {folder}")
+
+
 def main() -> int:
     logging.getLogger().addHandler(logging.NullHandler())
     with tempfile.TemporaryDirectory(prefix="wt-review-") as name:
         tmp = Path(name)
         for test in (test_instances, test_shared_fallback, test_update_exclusion, test_locked_logs,
-                     test_privacy, test_config_inf, test_uiprefs_root):
+                     test_privacy, test_config_inf, test_uiprefs_root, test_update_preflight,
+                     test_update_completion, test_map_inputs):
             try:
                 test(tmp)
             except Exception as error:                   # noqa: BLE001

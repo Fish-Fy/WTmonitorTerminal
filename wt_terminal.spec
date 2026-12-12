@@ -22,7 +22,6 @@ a = Analysis(
     datas=[
         ("config.example.yaml", "."),  # 仅打包公开默认配置
         ("LICENSE", "."),
-        ("assets/诊断.cmd", "."),
         ("assets", "assets"),        # 图标(窗口/任务栏用)
         ("src/web/static", "src/web/static"),  # 手机浏览器页面
     ],

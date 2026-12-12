@@ -401,10 +401,11 @@ def release_instance() -> None:
         pass
 
 
-def instance_running(root: Path) -> bool:
+def instance_running(root: Path, exclude_pid: int | None = None) -> bool:
     """同一程序目录是否还有终端在运行（看 .instances 里还被锁着的登记文件，不枚举进程）。
 
     每个实例各持一把锁，主实例先退出不影响检测其他实例；不同程序目录互不干扰。
+    exclude_pid 用于更新安装器跳过仍在运行的父进程登记（它自己的窗口还没关）。
     顺手删掉进程已结束留下的登记文件。
     """
     for directory in _instance_dirs(root):
@@ -413,6 +414,8 @@ def instance_running(root: Path) -> bool:
         except OSError:
             continue
         for path in entries:
+            if exclude_pid is not None and path.name.startswith(f"{exclude_pid}-"):
+                continue                                  # 父进程还在跑，不能算"其他实例"
             if _held_by_other(path):
                 return True
             try:

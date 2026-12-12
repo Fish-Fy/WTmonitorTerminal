@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import time
 from pathlib import Path
 
@@ -184,19 +185,27 @@ def rebind_scenes(data_root: Path, keep: str, sources: list[str]) -> None:
     for name in sources:
         if name != keep:
             scenes.pop(name, None)
-            _LAST_WRITE.pop(name, None)
-            _LAST_ITEMS.pop(name, None)
-    _LAST_ITEMS.pop(keep, None)
     mapimg.atomic_write(statics_path(data_root), json.dumps(
         {"version": VERSION, "scenes": scenes}, ensure_ascii=False, indent=1).encode("utf-8"))
+    # 合并后目标与来源的旧记录都不再可信，必须清掉对应数据根目录的缓存项。
+    _forget_scenes(data_root, {keep, *sources})
 
 
-def _mark_written(scene: str) -> None:
-    _LAST_WRITE[scene] = time.monotonic()
+def _cache_key(data_root: Path, scene: str) -> tuple[str, str]:
+    """内存缓存按数据根目录 + 场景区分：不同 data 目录下同名地图互不影响。"""
+    return os.path.normcase(os.path.abspath(data_root)), scene
 
 
-_LAST_WRITE: dict[str, float] = {}          # 场景 -> 上次写盘(monotonic), 只为"玩家动了"这种小事节流
-_LAST_ITEMS: dict[str, list] = {}           # 场景 -> 最近一次读到/写入的记录，用来在读盘、拿锁之前就判定"不用写"
+def _forget_scenes(data_root: Path, scenes) -> None:
+    """清掉指定场景的写盘节流和最近记录（改名合并、淘汰时用）。"""
+    for scene in scenes:
+        key = _cache_key(data_root, scene)
+        _LAST_WRITE.pop(key, None)
+        _LAST_ITEMS.pop(key, None)
+
+
+_LAST_WRITE: dict[tuple[str, str], float] = {}   # (数据根目录, 场景) -> 上次写盘(monotonic)
+_LAST_ITEMS: dict[tuple[str, str], list] = {}    # (数据根目录, 场景) -> 最近一次读到/写入的记录
 
 
 def remember(data_root: Path, scene: str | None, objs, *,
@@ -209,12 +218,13 @@ def remember(data_root: Path, scene: str | None, objs, *,
     items = extract(objs)
     if not items:
         return False
-    known = _LAST_ITEMS.get(scene)
+    key = _cache_key(data_root, scene)
+    known = _LAST_ITEMS.get(key)
     if known is not None:
         if known == items:
             return False
         if (_strip_player(known) == _strip_player(items)
-                and time.monotonic() - _LAST_WRITE.get(scene, 0.0) < player_interval):
+                and time.monotonic() - _LAST_WRITE.get(key, 0.0) < player_interval):
             return False
     return _remember_locked(data_root, scene, items, player_interval)
 
@@ -229,23 +239,31 @@ def _remember_locked(data_root: Path, scene: str, items: list[dict], player_inte
       玩家每秒都在动, 不节流就是 2 次/秒的 fsync + 原子替换, 纯属糟蹋盘。
     """
     scenes = read_all(data_root)
+    key = _cache_key(data_root, scene)
     old = (scenes.get(scene) or {}).get("items")
     if old == items:
-        _LAST_ITEMS[scene] = items
+        _LAST_ITEMS[key] = items
         return False
     if old and _strip_player(old) == _strip_player(items):
         now = time.monotonic()
-        if now - _LAST_WRITE.get(scene, 0.0) < player_interval:
-            _LAST_ITEMS[scene] = old
+        if now - _LAST_WRITE.get(key, 0.0) < player_interval:
+            _LAST_ITEMS[key] = old
             return False                      # 只是玩家挪了个位置: 等下一次节流窗口再写
     scenes[scene] = {"saved": int(time.time()), "items": items}
+    evicted: set[str] = set()
     if len(scenes) > MAX_SCENES:                       # 太大就按保存时间丢最老的
         ordered = sorted(scenes.items(),
                          key=lambda kv: int((kv[1] or {}).get("saved", 0) or 0))
-        scenes = dict(ordered[-MAX_SCENES:])
+        kept = dict(ordered[-MAX_SCENES:])
+        evicted = set(scenes) - set(kept)
+        scenes = kept
     payload = {"version": VERSION, "scenes": scenes}
     mapimg.atomic_write(statics_path(data_root),
                         json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"))
-    _mark_written(scene)
-    _LAST_ITEMS[scene] = items
+    if evicted:
+        # 被淘汰的场景不能再留在内存里，否则同一份数据会被误判为"已保存过"而不再写盘。
+        _forget_scenes(data_root, evicted)
+    if scene in scenes:
+        _LAST_WRITE[key] = time.monotonic()
+        _LAST_ITEMS[key] = items
     return True

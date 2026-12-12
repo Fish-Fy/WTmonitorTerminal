@@ -5,9 +5,9 @@
 PDM:Trojan.Win32.Generic 拦截。这里改成常规更新器的做法：旧版启动新版程序（可见窗口），
 新版等旧版退出后把旧文件挪到备份、把自己所在的 stage 复制进程序目录，再启动正式位置的新版。
 
-流程与原 install_update.ps1 一致：
+安装流程：
   1. 校验工作目录（在程序目录下、名字合规、不是重解析点），拿 .wt-update.lock；
-  2. 写 accepted 通知旧版可以关闭，最多等 45 秒；
+  2. 检查同目录其他实例，通过后写 accepted 通知旧版关闭，最多等 45 秒；
   3. 同目录还有别的终端在运行就放弃（旧版不重启，避免多开）；
   4. 旧文件 → work/previous，新文件从 stage 复制到程序目录（exe 最后放）；
   5. 启动新版并等它写 ready（最多 60 秒），成功后写 done，由新版清理工作目录；
@@ -30,6 +30,8 @@ import threading
 import time
 
 FINISH_FLAG = "--finish-update"
+# 同目录还有别的终端在运行：安装器在写 accepted 前退出，旧窗口保持不动，提示用户关闭后重试。
+EXIT_OTHER_INSTANCES = 3
 WORK_PATTERN = re.compile(r"wt-update-[a-z0-9_]+")
 LOCK_FILE = ".wt-update.lock"
 STATUS_FILE = ".wt-update-error.txt"
@@ -43,6 +45,10 @@ log = logging.getLogger("wt.update")
 
 class InstallFailure(Exception):
     pass
+
+
+class OtherInstanceRunning(InstallFailure):
+    """同一程序目录还有别的终端在运行，本次安装不写 accepted。"""
 
 
 # ---------------------------------------------------------------- 小工具
@@ -190,18 +196,27 @@ class Installer:
         self.child = None
         self.problem = ""
 
-    # 第一段在主线程、Qt 启动前做完：尽快让旧版看到 accepted 并关闭。
+    # 进度窗口就绪后在主线程交接，拒绝安装时保留原窗口。
     def begin(self) -> None:
         try:
             self.lock = _lock_exclusive(self.root / LOCK_FILE)
         except OSError as error:
             raise InstallFailure("另一个更新正在进行。") from error
-        self.parent = _Parent(self.parent_pid)
         try:
-            self.status.unlink(missing_ok=True)
-        except OSError:
-            pass
-        (self.work / "accepted").write_text("", encoding="ascii")
+            self.parent = _Parent(self.parent_pid)
+            # 父进程还在运行，它的登记必须跳过；同目录其他实例存在时不能写 accepted，
+            # 否则旧窗口会关闭，安装失败后用户看到的是"更新器未启动"。
+            from . import diagnostics
+            if diagnostics.instance_running(self.root, exclude_pid=self.parent_pid):
+                raise OtherInstanceRunning("同一文件夹里还有其他终端在运行，请先关闭它们再重试更新。")
+            try:
+                self.status.unlink(missing_ok=True)
+            except OSError:
+                pass
+            (self.work / "accepted").write_text("", encoding="ascii")
+        except BaseException:
+            self.close()                              # 未接手安装：释放锁和父进程句柄
+            raise
         log.info("开始安装更新：等待旧版本退出（pid %d）", self.parent_pid)
 
     def finish(self) -> bool:
@@ -262,7 +277,7 @@ class Installer:
             if time.monotonic() > deadline:
                 raise InstallFailure("新版本 60 秒内没有完成启动。")
             time.sleep(0.15)
-        (self.work / "done").write_text("", encoding="ascii")
+        self._write_done()                            # 标记失败只记警告，不回滚已成功的安装
 
     def _start(self, ready: Path | None = None):
         from .external_process import start_system_program
@@ -285,19 +300,31 @@ class Installer:
                 _retry(lambda: _remove(self.root / unit), f"撤回 {unit} ")
             for unit in reversed(self.moved):
                 _retry(lambda: os.replace(self.backup / unit, self.root / unit), f"恢复 {unit} ")
-            if self.moved or self.installed:
-                log.info("已回滚到旧版本")
-            self._write_status(self.problem)
-            # 已完整恢复：临时目录里没有需要保留的东西，交给下次启动清理（本进程还在 stage 里运行）
-            (self.work / "done").write_text("", encoding="ascii")
-            if self.parent_closed:
-                self._start()
-                log.info("已重新启动旧版本")
         except Exception as error:                     # noqa: BLE001
             from .diagnostics import scrub
             backup = self.backup.relative_to(self.root)
             log.error("回滚失败：%s；旧版本文件在程序目录的 %s", error, backup)
             self._write_status(scrub(f"{self.problem}\r\nRecovery: {backup}\r\n{error}"))
+            return                                     # 真正回滚失败：保留备份，不写 done
+        if self.moved or self.installed:
+            log.info("已回滚到旧版本")
+        self._write_status(self.problem)
+        # 已完整恢复：临时目录里没有需要保留的东西，交给下次启动清理（本进程还在 stage 里运行）。
+        # 写标记失败只记警告，不能阻止下面的旧版本重启。
+        self._write_done()
+        if self.parent_closed:
+            try:
+                self._start()
+                log.info("已重新启动旧版本")
+            except Exception as error:                 # noqa: BLE001 - 文件已恢复，启动失败不再回滚
+                log.error("旧版本已恢复，但无法重新启动：%s", error)
+
+    def _write_done(self) -> None:
+        """写清理标记；失败只记警告，不影响安装成功或回滚后的重启。"""
+        try:
+            (self.work / "done").write_text("", encoding="ascii")
+        except OSError as error:
+            log.warning("无法写入更新清理标记：%s", error)
 
     def _write_status(self, text: str) -> None:
         from .diagnostics import scrub
@@ -388,6 +415,9 @@ def run() -> int:
     ui = _open_progress_window()                      # 先建窗口，再写 accepted
     try:
         installer.begin()
+    except OtherInstanceRunning as error:
+        log.warning("%s", error)
+        return EXIT_OTHER_INSTANCES
     except (InstallFailure, OSError) as error:
         log.error("无法开始安装更新：%s", error)
         return 1
