@@ -19,6 +19,9 @@ Windows 桌面战术面板，汇总 War Thunder 本地 `127.0.0.1:8111` 接口�
 
 ## 主要功能
 
+- 鼠标移入列表即可滚动，滚到边缘后继续滚动侧栏。点击或用 Tab 选中滑块、下拉框后可用滚轮调值，指针移开即停止调值。
+- 地图库搜索支持回车和 Esc，方案列表最多显示五行，可折叠标点与区域。底图和热力图的透明度可分开设置。
+
 - 实时战术地图、轨迹、出生点和占领区显示。
 - 陆战历史热力图可在「地图显示」或「地图库」中叠加，支持调整透明度、对比度和红蓝强度。
 - 陆战剩余时间根据双方已识别名单和地图可见单位估算。
@@ -59,7 +62,7 @@ py -3.12 -m venv .venv
 
 默认配置见 [config.example.yaml](config.example.yaml)。需要自定义时，将它复制为 config.yaml。昵称也可在程序内设置。程序运行后会将本地数据保存在 data 目录，实时地图来自游戏本地 8111 接口。预缓存地图库随 Windows 发布包提供。
 
-从源码运行时，如需启用历史热力图，从 [v1.1.10 完整便携包](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.1.10/WTMonitorTerminal-v1.1.10-Windows-x64.zip) 取出 `_internal/heatmaps/heatmaps.zip`，放到源码目录下的 `data/heatmaps.zip`，保留 ZIP 原样。热力图由 WT-Heatmaps 提供，署名和 CC BY-NC-SA 4.0 许可见 [WT-Heatmaps.txt](assets/WT-Heatmaps.txt)。
+从源码运行时，如需启用历史热力图，从 [v1.2.1 完整便携包](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.1/WTMonitorTerminal-v1.2.1-Windows-x64.zip) 取出 `_internal/heatmaps/heatmaps.zip`，放到源码目录下的 `data/heatmaps.zip`，保留 ZIP 原样。热力图由 WT-Heatmaps 提供，署名和 CC BY-NC-SA 4.0 许可见 [WT-Heatmaps.txt](assets/WT-Heatmaps.txt)。
 
 如需构建 Windows 可执行文件，先在虚拟环境安装 PyInstaller，再运行打包.bat。
 
@@ -109,6 +112,8 @@ Existing portable installations can use Check for Updates. Starting with v1.1.6,
 ### Main features
 
 - Live tactical map with movement trails, spawn points, and capture zones.
+- Scroll lists under the pointer. At the edge of a list, scrolling continues in the sidebar. Click or Tab into a control to adjust its value with the wheel. Moving away stops wheel edits.
+- The base map and heatmap have independent opacity settings.
 - Historical ground battle heatmaps with opacity, contrast, and red and blue intensity controls in Map Display and Map Library.
 - Ground battle time estimates based on the detected rosters and units visible on the map.
 - Diagnostics can copy a redacted report. If the app cannot open, check the logs in the `logs` folder and share them after confirming they contain no private information.
@@ -148,7 +153,7 @@ py -3.12 -m venv .venv
 
 See [config.example.yaml](config.example.yaml) for defaults. Copy it to config.yaml to customize settings, or set your nickname in the app. The app stores local data under data and reads live maps from the game's local interface on port 8111. The pre-cached map library ships with the Windows release.
 
-To enable historical heatmaps when running from source, copy `_internal/heatmaps/heatmaps.zip` from the [v1.1.10 full portable package](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.1.10/WTMonitorTerminal-v1.1.10-Windows-x64.zip) to `data/heatmaps.zip` in the source directory. Keep the inner ZIP intact. See [WT-Heatmaps.txt](assets/WT-Heatmaps.txt) for attribution and the CC BY-NC-SA 4.0 license.
+To enable historical heatmaps when running from source, copy `_internal/heatmaps/heatmaps.zip` from the [v1.2.1 full portable package](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.1/WTMonitorTerminal-v1.2.1-Windows-x64.zip) to `data/heatmaps.zip` in the source directory. Keep the inner ZIP intact. See [WT-Heatmaps.txt](assets/WT-Heatmaps.txt) for attribution and the CC BY-NC-SA 4.0 license.
 
 To build the Windows executable, install PyInstaller in the virtual environment and run 打包.bat.
 

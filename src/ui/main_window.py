@@ -11,11 +11,11 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
-from PySide6.QtCore import QItemSelectionModel, QRect, Qt, QTimer, QSignalBlocker
+from PySide6.QtCore import QItemSelectionModel, QRect, QSize, Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QWidget, QSplitter, QHBoxLayout, QVBoxLayout, QLabel,
-    QComboBox, QPushButton, QMessageBox, QListWidget, QListWidgetItem,
+    QComboBox, QPushButton, QMessageBox, QListView, QListWidget, QListWidgetItem,
     QCheckBox, QMenu, QAbstractItemView, QLineEdit, QInputDialog, QStackedWidget, QScrollArea, QSizePolicy,
     QDialog, QDialogButtonBox, QApplication, QGridLayout, QTabBar,
 )
@@ -52,6 +52,7 @@ from .map_view import MapView, MarkerItem
 from .submenu_aim import AimMenu
 from .roster_panel import RosterPanel
 from .scrolling_text import ScrollingLabel
+from .sidebar_wheel import SidebarWheelFilter
 from .event_panel import EventPanel
 from .alert_panel import AlertPanel
 from .combat_overlay import CombatOverlay
@@ -71,6 +72,7 @@ BILIBILI_PROFILE_URL = "https://space.bilibili.com/513525002"
 _RECONNECT_WAIT = 5.0
 # 刷新时转子至少转这么久: 线程本身 100ms 内就退完, 一闪而过等于没有反馈。
 _RECONNECT_MIN_BUSY = 0.5
+_MAX_VISIBLE_SCHEME_ROWS = 5
 
 
 class ElidedLabel(QLabel):
@@ -99,6 +101,13 @@ class NicknameLabel(ScrollingLabel):
     def set_title(self, text):
         self.setText(text)
         self.setToolTip(text)
+
+
+class SchemeList(QListWidget):
+    def updateGeometries(self):
+        super().updateGeometries()
+        # Qt updates row geometry when the scrollbar appears, but can leave index widgets at the old width.
+        self.updateEditorGeometries()
 
 
 class MainWindow(FramelessWindow):
@@ -188,7 +197,9 @@ class MainWindow(FramelessWindow):
         # 独立置顶透明小窗: 交战车型速览 + 告警横幅(浮在游戏画面右侧, 点击穿透)
         oc = cfg.combat_overlay
         self._combat_overlay = CombatOverlay(ttl=oc.ttl, max_rows=oc.max_rows) if oc.enabled else None
+        self.clear_log: list[str] = []          # 每次清空的原因留痕(悬案终结器)
         self._veh_kind = "unknown"            # 我在开的载体类型: air/ground/other/unknown
+        self._aircraft_at = float("-inf")      # 最近一次地图帧确认 Player 是飞机
         self._online = False                  # 8111 接口是否在线(刷新按钮据此点亮)
         self._map_locked = False              # 手动选图(离线规划)后锁住, 不再跟随游戏地图
         self._library_mode = False
@@ -378,30 +389,30 @@ class MainWindow(FramelessWindow):
         self.reconnect_button.clicked.connect(self.reconnect_now)
         heading.addWidget(self.reconnect_button)
         context_layout.addLayout(heading)
-        identity_row = QHBoxLayout()
+        identity_row = QGridLayout()
+        identity_row.setVerticalSpacing(3)
+        identity_row.setColumnStretch(0, 1)
         self.nickname_label = NicknameLabel()
         self.nickname_label.setObjectName("nicknameLabel")
         self.nickname_label.set_title(tr('我：{0}', self.cfg.identity.my_nick) if self.cfg.identity.my_nick else tr("未设置游戏昵称"))
-        identity_row.addWidget(self.nickname_label, 1)
+        identity_row.addWidget(self.nickname_label, 0, 0)
         self.support_button = NavButton("like", tr("点赞与反馈"))
         self.support_button.setCheckable(False)
         self.support_button.setFixedSize(28, 28)
         self.support_button.clicked.connect(self._show_project_support)
-        identity_row.addWidget(self.support_button)
+        identity_row.addWidget(self.support_button, 0, 1, Qt.AlignmentFlag.AlignVCenter)
         self.nickname_button = QPushButton(tr("修改昵称") if self.cfg.identity.my_nick else tr("设置昵称"))
         self.nickname_button.setToolTip(tr("设置自己的游戏昵称，用于本局敌友识别"))
         self.nickname_button.clicked.connect(self.edit_game_nickname)
-        identity_row.addWidget(self.nickname_button)
+        identity_row.addWidget(self.nickname_button, 0, 2, Qt.AlignmentFlag.AlignVCenter)
         from .update_controls import show_diagnostics
-        update_column = QVBoxLayout()
-        update_column.setSpacing(3)
         if self.update_button is not None:
-            update_column.addWidget(self.update_button)
+            identity_row.addWidget(self.update_button, 0, 3, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.diagnostics_button = QPushButton(tr("诊断"))
         self.diagnostics_button.setToolTip(tr("查看并复制诊断报告"))
         self.diagnostics_button.clicked.connect(lambda: show_diagnostics(self))
-        update_column.addWidget(self.diagnostics_button, 0, Qt.AlignmentFlag.AlignRight)
-        identity_row.addLayout(update_column)
+        diagnostics_row = int(self.update_button is not None)
+        identity_row.addWidget(self.diagnostics_button, diagnostics_row, 3, Qt.AlignmentFlag.AlignRight)
         context_layout.addLayout(identity_row)
         self.context_hint = QLabel(tr("等待地图"))
         self.context_hint.setObjectName("contextHint")
@@ -442,6 +453,7 @@ class MainWindow(FramelessWindow):
         self.workspace_tabs.hide()
         right_layout.addWidget(self.workspace_tabs)
         self.sidebar_stack = QStackedWidget()
+        self.sidebar_wheel_filter = SidebarWheelFilter(self.sidebar_stack)
         right_layout.addWidget(self.sidebar_stack, 1)
         self.live_sidebar = QWidget()
         self.live_scroll = QScrollArea()
@@ -501,10 +513,11 @@ class MainWindow(FramelessWindow):
         gbl.addWidget(self.scheme_task)
 
         # 点击列表项切换方案。
-        self.scheme_list = QListWidget()
+        self.scheme_list = SchemeList()
+        self.scheme_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scheme_list.setResizeMode(QListView.ResizeMode.Adjust)
         self.scheme_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.scheme_list.customContextMenuRequested.connect(self._scheme_menu)
-        self.scheme_list.setMaximumHeight(56)      # 3 行够点选, 再多让它内部滚动, 别挤识别列表
         self.scheme_list.setToolTip(tr("点一下切换方案；优先载入当前任务的方案"))
         self.scheme_list.currentItemChanged.connect(self._on_scheme_clicked)
         gbl.addWidget(self.scheme_list)
@@ -519,19 +532,25 @@ class MainWindow(FramelessWindow):
         self.scheme_visibility_hint.hide()
         gbl.addWidget(self.scheme_visibility_hint)
 
-        self.marker_list_label = QLabel(tr("标点与区域"))
-        self.marker_list_label.setProperty("muted", True)
-        gbl.addWidget(self.marker_list_label)
+        self.marker_section = CollapsibleBox(tr("标点与区域"), collapsed=True)
+        marker_body = QWidget()
+        marker_layout = QVBoxLayout(marker_body)
+        marker_layout.setContentsMargins(0, 0, 0, 0)
         self.marker_list = QListWidget()
         self.marker_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.marker_list.setToolTip(tr("单击选中，双击定位"))
         self.marker_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.marker_list.customContextMenuRequested.connect(self._area_list_menu)
-        gbl.addWidget(self.marker_list, 1)
+        self.marker_list.setMinimumHeight(60)
+        self.marker_list.setMaximumHeight(100)
+        marker_layout.addWidget(self.marker_list)
+        self.marker_empty = QLabel(tr("暂无标点或区域"))
+        self.marker_empty.setProperty("muted", True)
+        marker_layout.addWidget(self.marker_empty)
+        self.marker_section.set_body(marker_body)
+        gbl.addWidget(self.marker_section)
         sc_box = CollapsibleBox(tr(PANEL_LABELS["schemes"]))
         sc_box.set_body(gb)
-        self.marker_list.setMinimumHeight(60)
-        self.marker_list.setMaximumHeight(100)     # 顶部导航也占高度，优先给识别列表留空间
         rv.addWidget(sc_box)
         self.panels["schemes"] = sc_box
 
@@ -732,7 +751,11 @@ class MainWindow(FramelessWindow):
         if value != getattr(self.ui_prefs, key):
             setattr(self.ui_prefs, key, value)
             self._save_ui_prefs()
-            self._refresh_heatmap()
+            if key == "map_base_opacity":
+                self.map_view.set_base_opacity(value)
+                self._refresh_heatmap_panels()
+            else:
+                self._refresh_heatmap()
 
     def _set_heatmap_target(self, scene=None, info=None, *, offline=False, public_level=None):
         meta = mapimg.read_meta(self.data_root, scene) if scene else {}
@@ -902,6 +925,7 @@ class MainWindow(FramelessWindow):
         self.roster_panel.set_alive_only(self.ui_prefs.alive_only)
         self.roster_panel.set_highlight_killers(self.ui_prefs.highlight_killers)
         self.roster_panel.set_name_width(self.ui_prefs.roster_name_width)
+        self.map_view.set_base_opacity(self.ui_prefs.map_base_opacity)
         self.map_view.settings.guard_circle = self.ui_prefs.guard_circle
         self.map_view.set_ccrp_turn_hint(self.ui_prefs.ccrp_turn_hint)
         self.map_view.settings.teammate_trails = self.ui_prefs.teammate_trails
@@ -1127,10 +1151,16 @@ class MainWindow(FramelessWindow):
     # ---------------- 载具读数只对已确认的飞机显示 ----------------
     def _set_vehicle_kind(self, kind: str) -> None:
         """仅 Player 的 aircraft 类型可开启仪表，与地图分类和战斗模式无关。"""
+        if kind != "air":
+            self._aircraft_at = float("-inf")
         if kind in ("air", "ground"):
             self._live_maps.vehicle = kind
         if kind == self._veh_kind:
             return
+        if self._veh_kind == "air":
+            self._att_raw = self._st_sample = None
+            self._att_vehicle = ""
+            self._att_est.reset()
         self._veh_kind = kind
         # 空帧/换图期间保留飞机限制，直到本人载具重新确认，避免视角突然放大。
         if kind != "unknown":
@@ -1139,7 +1169,11 @@ class MainWindow(FramelessWindow):
 
     def _update_vehicle_kind(self, objs) -> None:
         me = next((o for o in objs if o.is_player), None)
+        if me is None and self._clock() - self._aircraft_at <= LIVE_FRAME_SEC:
+            return  # 观战切帧可能暂缺 Player，短暂沿用上次确认的飞机类型。
         kind = str(getattr(me, "type", "") or "").lower()
+        if kind == "aircraft":
+            self._aircraft_at = self._game_objects_at
         self._set_vehicle_kind("air" if kind == "aircraft" else
                                "ground" if kind.startswith("ground") else
                                "other" if kind and kind != "unknown" else "unknown")
@@ -1290,9 +1324,11 @@ class MainWindow(FramelessWindow):
 
         文案里通常根本没有我自己的载具（除非我参与击杀/被击落），所以本人载具得靠遥测补。
         """
+        if att is None or not att.valid:
+            return  # 暂缺仪表帧时保留上次读数，由时效检查统一清理。
         self._att_raw = att
-        self._att_rx = time.monotonic()
-        vehicle = getattr(att, "vehicle", "") if att is not None else ""
+        self._att_rx = self._clock()
+        vehicle = att.vehicle
         if vehicle != self._att_vehicle:      # 换机型: 估算历史(罗盘窗口)不能跨机沿用
             self._att_vehicle = vehicle
             self._att_est.reset()
@@ -1300,19 +1336,17 @@ class MainWindow(FramelessWindow):
         if self.roster.set_self_vehicle(getattr(att, "vehicle", None)):
             self._roster_dirty = True
 
+
     def _apply_attitude(self) -> None:
         """把原始姿态 + /state 一起交给估算器；有真地平仪时它是直通。
 
         两路数据各自有到达时间：任何一路断流超过 2 s，就当作没有，
         不许拿旧 heading 配新 state 拼出一个"看起来很实时"的假姿态。
         """
-        now = time.monotonic()
-        att_raw = self._att_raw if now - self._att_rx <= 2.0 else None
-        st = self._st_sample if now - self._st_rx <= 2.0 else None
-        att = self._att_est.update(att_raw, st, now)
-        if att_raw is None:
-            att = None
-        self.map_view.set_attitude(att)
+        now = self._clock()
+        att_raw = self._att_raw if now - self._att_rx <= LIVE_FRAME_SEC else None
+        st = self._st_sample if now - self._st_rx <= LIVE_FRAME_SEC else None
+        self.map_view.set_attitude(self._att_est.update(att_raw, st, now))
 
 
     def _remember_map_kind(self, objs, scene=None) -> None:
@@ -1384,9 +1418,20 @@ class MainWindow(FramelessWindow):
 
     def _expire_game_objects(self) -> None:
         self._refresh_ticket_eta()
-        if self._clock() - self._game_objects_at > LIVE_FRAME_SEC:
+        now = self._clock()
+        vehicle_at = self._aircraft_at if self._veh_kind == "air" else self._game_objects_at
+        if now - vehicle_at > LIVE_FRAME_SEC:
             self._set_vehicle_kind("unknown")
-        if (not self._map_locked and self._clock() - self._last_live_at > LIVE_FRAME_SEC
+        attitude_expired = self._att_raw is not None and now - self._att_rx > LIVE_FRAME_SEC
+        state_expired = self._st_sample is not None and now - self._st_rx > LIVE_FRAME_SEC
+        if attitude_expired:
+            self._att_raw = None
+        if state_expired:
+            self._st_sample = None
+            self.map_view.set_telemetry(None)
+        if attitude_expired or state_expired:
+            self._apply_attitude()
+        if (not self._map_locked and now - self._last_live_at > LIVE_FRAME_SEC
                 and (self._scene is not None or self.ui_prefs.desktop_map_mode == "follow")):
             self._render_game_objects([])
 
@@ -1605,13 +1650,12 @@ class MainWindow(FramelessWindow):
             self._killcorr_timer.start()
 
     def _on_state(self, st):
-        if not st or not st.get("valid"):
-            self._set_vehicle_kind("unknown")
         sample = parse_state(st)
-        self._st_sample = sample if sample.valid else None
-        self._st_rx = time.monotonic()
-        self.map_view.set_telemetry(sample)
-        self._apply_attitude()
+        if sample.valid:
+            self._st_sample = sample
+            self._st_rx = self._clock()
+            self.map_view.set_telemetry(sample)
+            self._apply_attitude()
         self._announce(self.alerts.on_state(st))
 
     def _announce(self, reasons, log_as: str | None = None) -> None:
@@ -2085,6 +2129,9 @@ class MainWindow(FramelessWindow):
                 self._show_preferred_map()
         why = reason or self.battle.last_reason or tr("未记录原因")
         line = f"#{self.battle.battle_id} {why}"
+        self.clear_log.append(line)
+        if len(self.clear_log) > 50:
+            del self.clear_log[:-50]
         self.event_panel.clear_feed()
         self._feed_seen.clear()
         self.alerts.reset()
@@ -2260,9 +2307,9 @@ class MainWindow(FramelessWindow):
     def _refresh_scheme_list(self):
         """重建方案列表并高亮当前方案(不触发切换)。"""
         self._known_scheme_ids = {scheme.id for scheme in self._schemes}
+        visible = self._visible_schemes()
         self.scheme_list.blockSignals(True)
         self.scheme_list.clear()
-        visible = self._visible_schemes()
         for s in visible:
             name = s.name + (tr(" · 已绑定任务") if s.task_ids else "")
             it = QListWidgetItem(name)
@@ -2276,7 +2323,7 @@ class MainWindow(FramelessWindow):
             holder.setAutoFillBackground(True)
             holder.setToolTip(name)
             layout = QHBoxLayout(holder)
-            layout.setContentsMargins(4, 0, 4, 0)
+            layout.setContentsMargins(6, 4, 6, 4)
             label = ElidedLabel(name)
             label.setObjectName("schemeRowName")
             label.setProperty("active", active)
@@ -2290,6 +2337,8 @@ class MainWindow(FramelessWindow):
             check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             check.toggled.connect(lambda checked, sid=s.id: self._toggle_reference(sid, checked))
             layout.addWidget(check)
+            # 方案名由 ElidedLabel 省略，长文本不应撑宽整行。
+            it.setSizeHint(QSize(0, holder.sizeHint().height() + 2))
             self.scheme_list.setItemWidget(it, holder)
         if self._current:
             idx = next((i for i, s in enumerate(visible) if s.id == self._current.id), -1)
@@ -2297,6 +2346,10 @@ class MainWindow(FramelessWindow):
                 self.scheme_list.setCurrentRow(idx)
         self.scheme_list.blockSignals(False)
         self._refresh_references()
+        if visible:
+            row_count = min(len(visible), _MAX_VISIBLE_SCHEME_ROWS)
+            rows_height = sum(self.scheme_list.sizeHintForRow(row) for row in range(row_count))
+            self.scheme_list.setFixedHeight(rows_height + 2 * self.scheme_list.frameWidth())
         self.scheme_list.setVisible(bool(visible))
         self.scheme_empty.setVisible(not visible)
         self.scheme_empty.setText(tr("暂无方案") if self._scene else tr("等待地图"))
@@ -2349,9 +2402,9 @@ class MainWindow(FramelessWindow):
                 for number, area in enumerate(self._current.areas, 1):
                     self._add_scheme_entry(f"[{tr(AREA_TYPES[area.type])}] {number}", "area", area.id)
         has_entries = self.marker_list.count() > 0
-        self.marker_list_label.setVisible(self._current is not None)
+        self.marker_section.setVisible(self._current is not None)
         self.marker_list.setVisible(has_entries)
-        self.marker_list_label.setText(tr("标点与区域") if has_entries else tr("暂无标点或区域"))
+        self.marker_empty.setVisible(not has_entries)
         if not self._current:
             return
         self._on_map_selection_changed()

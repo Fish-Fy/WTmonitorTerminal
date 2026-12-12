@@ -8,6 +8,7 @@ import sys
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import tempfile
 from dataclasses import replace
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -32,7 +33,8 @@ def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     tmp = tempfile.mkdtemp(prefix="wtm-ui-")
     cfg = replace(load_config(ROOT / "config.yaml"), data_dir=tmp, config_blk_path="")
-    win = MainWindow(cfg, root=ROOT)
+    with patch("src.ui.main_window.Poller.start"):
+        win = MainWindow(cfg, root=ROOT)
     win.show()
     win._show_sidebar("map")
     app.processEvents()
@@ -43,6 +45,7 @@ def main() -> int:
     win.map_view.load_image(img, new_scene=True, map_info=MapInfo(
         valid=True, grid_zero=(0.0, 0.0), grid_size=(100000.0, 100000.0),
         grid_steps=(100000.0, 100000.0)))
+    win.map_view.set_online(True)
     win.map_view.set_map_objects([MapObj(type="aircraft", icon="player",
                                          color="yellow", x=0.5, y=0.5)])
     app.processEvents()
@@ -103,6 +106,8 @@ def main() -> int:
     out = ROOT / "out"
     out.mkdir(exist_ok=True)
     win.grab().save(str(out / "ui_fire_control.png"))
+    win.close()
+    app.processEvents()
     print("OK")
     return 0
 

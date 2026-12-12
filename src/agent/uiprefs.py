@@ -26,7 +26,8 @@ UI_STATE_FILE = "ui_state.json"
 log = logging.getLogger(__name__)
 WINDOW_LAYOUTS = {"auto": "自动", "landscape": "横屏", "portrait": "竖屏"}
 HEATMAP_CONTROLS = {
-    "heatmap_opacity": ("透明度", 100),
+    "heatmap_opacity": ("热力图透明度", 100),
+    "map_base_opacity": ("底图透明度", 100),
     "heatmap_contrast": ("对比度", 200),
     "heatmap_red": ("红色强度", 200),
     "heatmap_blue": ("蓝色强度", 200),
@@ -63,6 +64,14 @@ def _number_in_range(value: Any, limits: tuple[float, float], default: float) ->
     return default
 
 
+def _window_rect(value: Any) -> tuple[int, int, int, int] | None:
+    if (isinstance(value, list) and len(value) == 4
+            and all(type(part) is int and abs(part) < 2**30 for part in value)
+            and value[2] > 0 and value[3] > 0):
+        return tuple(value)
+    return None
+
+
 @dataclass
 class UiPrefs:
     state: dict[str, dict[str, bool]] = field(default_factory=lambda: copy.deepcopy(DEFAULTS))
@@ -97,6 +106,7 @@ class UiPrefs:
     heatmap_live: bool = False
     heatmap_library: bool = False
     heatmap_opacity: int = 55
+    map_base_opacity: int = 100
     heatmap_contrast: int = 100
     heatmap_red: int = 100
     heatmap_blue: int = 100
@@ -214,11 +224,8 @@ class UiPrefs:
             layout = flags.get("window_layout")
             if isinstance(layout, str) and layout in WINDOW_LAYOUTS:
                 p.window_layout = layout
-            geometry = flags.get("window_geometry")
-            if (isinstance(geometry, list) and len(geometry) == 4
-                    and all(type(value) is int and abs(value) < 2**30 for value in geometry)
-                    and geometry[2] > 0 and geometry[3] > 0):
-                p.window_geometry = tuple(geometry)
+            p.window_geometry = _window_rect(flags.get("window_geometry"))
+            if p.window_geometry is not None:
                 p.window_maximized = _bool(flags.get("window_maximized"), False)
             for key in ("desktop_map_mode", "phone_map_mode"):
                 mode = flags.get(key)

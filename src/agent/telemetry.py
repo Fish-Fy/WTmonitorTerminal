@@ -36,8 +36,8 @@ class Attitude:
     pitch/roll 为 None = 这架飞机没给地平仪数据（如 F-15EX 的玻璃座舱），
     由 AttitudeEstimator 用 /state 估算；estimated=True 表示是算出来的，不是仪表值。
     """
-    pitch: float | None = None  # 度，抬头为正
-    roll: float | None = None   # 度，右倾(右翼下)为正
+    pitch: float | None = 0.0   # 度，抬头为正
+    roll: float | None = 0.0    # 度，右倾(右翼下)为正
     heading: float = 0.0        # 度，罗盘 0..360
     vario: float = 0.0          # m/s
     aoa: float | None = None    # 度（indicators 自带的 aoa）

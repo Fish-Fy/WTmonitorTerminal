@@ -1,9 +1,27 @@
 """Display controls shared by the live map and the library."""
 from PySide6.QtCore import Qt, QSignalBlocker
-from PySide6.QtWidgets import QCheckBox, QGridLayout, QLabel, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QGridLayout,
+    QLabel,
+    QSlider,
+    QStyle,
+    QVBoxLayout,
+    QWidget,
+)
 
 from ..agent.uiprefs import HEATMAP_CONTROLS
 from ..i18n import tr
+
+
+class _HeatmapSlider(QSlider):
+    def initStyleOption(self, option):
+        super().initStyleOption(option)
+        thickness = self.style().pixelMetric(
+            QStyle.PixelMetric.PM_SliderThickness, option, self
+        )
+        vertical_padding = max(0, (option.rect.height() - thickness) // 2)
+        option.rect = option.rect.adjusted(3, vertical_padding, -3, -vertical_padding)
 
 
 class HeatmapPanel(QWidget):
@@ -25,13 +43,14 @@ class HeatmapPanel(QWidget):
         for row, (key, (label, maximum)) in enumerate(HEATMAP_CONTROLS.items()):
             name = tr(label)
             caption = QLabel(name)
-            slider = QSlider(Qt.Orientation.Horizontal)
+            slider = _HeatmapSlider(Qt.Orientation.Horizontal)
+            slider.setMinimumHeight(max(22, slider.sizeHint().height() + 6))
             slider.setRange(0, maximum)
             slider.setSingleStep(5)
             slider.setPageStep(10)
             slider.setTracking(False)
             slider.setAccessibleName(name)
-            if key == "heatmap_opacity":
+            if key in {"heatmap_opacity", "map_base_opacity"}:
                 slider.setToolTip(tr("0% 完全透明，100% 为原图透明度。"))
             caption.setBuddy(slider)
             value_label = QLabel()

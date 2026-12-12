@@ -200,6 +200,7 @@ class MapOverlay(QWidget):
             self._last_rx = self._clock()
             self._fuel_endurance.update(st.fuel_kg, self._last_rx, st.fuel0_kg)
         else:
+            self._st = None
             self._fuel_endurance.reset()
         self.update()
 

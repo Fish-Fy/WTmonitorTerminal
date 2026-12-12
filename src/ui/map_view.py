@@ -475,6 +475,7 @@ class MapView(QGraphicsView):
         self._scene.setItemIndexMethod(QGraphicsScene.NoIndex)
 
         self._base: QGraphicsPixmapItem | None = None
+        self._base_opacity = 1.0
         self._radio_info = None
         self._radio_timer = QTimer(self)
         self._radio_timer.setInterval(100)
@@ -686,6 +687,11 @@ class MapView(QGraphicsView):
         super().drawForeground(painter, rect)
         paint_radio_alerts(self, painter)
 
+    def set_base_opacity(self, percent: int) -> None:
+        self._base_opacity = percent / 100
+        if self._base is not None:
+            self._base.setOpacity(self._base_opacity)
+
     # ---- 叠加层接口 ----
     def set_attitude(self, att: Attitude | None) -> None:
         self.overlay.set_attitude(att)
@@ -698,12 +704,7 @@ class MapView(QGraphicsView):
         if not online:
             self._record_flight_position(None)
             self.clear_fire_control_guides()
-            # 断线后 TAS/高度都停在最后一帧, 倒计时会像还在走: 直接清掉时间行
-            self._clear_bomb_countdown()
-
-    def _clear_bomb_countdown(self) -> None:
-        for item in self._bomb_items:
-            item.set_time("")
+            self._refresh_bomb_target(self._last_objs)
 
     def _ratio_to_radius(self, ratio: float) -> float:
         """比例(占可视区边长) → 归一化半径。还没 fit 过就按整张图算。"""
@@ -1001,6 +1002,11 @@ class MapView(QGraphicsView):
         if active == self._aircraft_active:
             return
         self._aircraft_active = active
+        self._fixed_grid.update()
+        self.viewport().update()
+        if not active and self._bomb_guidance_live():
+            self.clear_bomb_target()
+            self._terminal_press = None
         self._refresh_death_marker_visibility()
         self.display_settings_changed.emit()
 
@@ -1085,7 +1091,8 @@ class MapView(QGraphicsView):
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             player = next((o for o in self._last_objs if o.is_player and not o.is_segment), None)
             self._terminal_press = (e.position().toPoint()
-                                    if player is not None and player.type == "aircraft" else None)
+                                    if self._bomb_guidance_live() and player is not None
+                                    and player.type == "aircraft" else None)
             if self.fixed_crop_active():
                 e.accept()
                 return
@@ -1286,6 +1293,11 @@ class MapView(QGraphicsView):
         if scene != self._scene_name:
             self.cancel_area_edit()
             self.set_spawn_areas(())
+            self.clear_bomb_target()
+            self._terminal_press = None
+            self._heading_cache = None
+            self._record_flight_position(None)
+            self.clear_fire_control_guides()
         self._scene_name = scene
 
     def load_image(self, img: QImage, *, new_scene: bool = False, map_info=None, public_level=None):
@@ -1298,6 +1310,7 @@ class MapView(QGraphicsView):
         if self._base is None:
             self._base = self._scene.addPixmap(pm)
             self._base.setZValue(0.0)
+            self._base.setOpacity(self._base_opacity)
         else:
             self._base.setPixmap(pm)
         self._img_w = max(pm.width(), 1)
@@ -1390,7 +1403,7 @@ class MapView(QGraphicsView):
         self._objs_stale = bool(stale)
         if stale:
             self.clear_fire_control_guides()
-            self._clear_bomb_countdown()
+            self._refresh_bomb_target(self._last_objs)
         animate_zones = not stale and not self._public_layout and bool(self._zone_sweeps)
         for item, _, _ in self._zone_sweeps:
             item.setVisible(animate_zones)
@@ -1465,6 +1478,9 @@ class MapView(QGraphicsView):
             self.settings.teammate_heading and not stale and not public_layout and not self._aircraft_active
         )
         players = [o for o in objs if not o.is_segment and o.is_player]
+        if not stale and not public_layout and players and players[0].type != "aircraft":
+            self.clear_bomb_target()
+            self._terminal_press = None
         if record_tracks and not stale and not public_layout:
             self._record_flight_position(players[0] if players else None)
         follow = bool(players and self.settings.follow_player and not self._area_editor and not stale)
@@ -2078,8 +2094,12 @@ class MapView(QGraphicsView):
     def bombing_points(self) -> list[tuple[float, float]]:
         return [(o.x, o.y) for o in self._bombing_points(self._last_objs)]
 
+    def _bomb_guidance_live(self) -> bool:
+        return (self._base is not None and self.overlay._online and not self._objs_stale
+                and not self._public_layout and not getattr(self.win, "_map_locked", False))
+
     def _set_bomb_target_at(self, pos) -> None:
-        if self._img_w <= 0 or self._img_h <= 0 or not self.viewport().rect().contains(pos):
+        if not self._bomb_guidance_live() or not self.viewport().rect().contains(pos):
             return
         if self._bomb_target is not None and self._bomb_items:
             if (self.mapFromScene(self._bomb_items[0].pos()) - pos).manhattanLength() <= 15:
@@ -2179,7 +2199,7 @@ class MapView(QGraphicsView):
         item.setPos(x * width, y * height)
         item.setToolTip(tr('[轰炸目标] ({0:.3f},{1:.3f})', x, y))
         # 断线/过期帧重绘时不能再把倒计时和引导线画回来: 它们只对实时数据有意义。
-        live = bool(getattr(self.overlay, "_online", False)) and not self._objs_stale
+        live = self._bomb_guidance_live()
         parts: list[str] = []
         color = "#ffd23f"
         player = next((o for o in objs if o.is_player and not o.is_segment), None)
@@ -2189,10 +2209,11 @@ class MapView(QGraphicsView):
             distance = self._distance_m(player, x, y)
             if distance is not None:
                 parts.append(self._format_distance(distance))
-            offset = self._turn_offset(self._bearing_deg(player, x, y), self._course_heading_deg())
-            hint = self._format_turn(offset)
-            if hint:
-                parts.append(hint)
+            if live:
+                offset = self._turn_offset(self._bearing_deg(player, x, y), self._course_heading_deg())
+                hint = self._format_turn(offset)
+                if hint:
+                    parts.append(hint)
             movement = None
             if self._flight_delta is not None:
                 dx, dy = self._flight_delta

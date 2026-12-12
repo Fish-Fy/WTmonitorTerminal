@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Signal, QSignalBlocker
+from PySide6.QtCore import QSize, Qt, Signal, QSignalBlocker, QEvent
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -136,6 +136,8 @@ def _icon_list(parent: QWidget) -> QListWidget:
     w.setResizeMode(QListWidget.ResizeMode.Adjust)
     w.setMovement(QListWidget.Movement.Static)
     w.setWordWrap(True)
+    w.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+    w.verticalScrollBar().setSingleStep(40)      # 每格默认 120px: 三档滚轮行距为一格
     return w
 
 
@@ -391,7 +393,38 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
             v.addWidget(close)
         self.list.currentItemChanged.connect(self._update_selection)
 
+        # 搜索框和列表的 Enter/Esc 在对话框内处理，避免落到默认按钮或主窗口 Esc 快捷键。
+        self.search_edit.installEventFilter(self)
+        self.list.installEventFilter(self)
+        self.list.viewport().installEventFilter(self)
+
         self._reload()
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        if kind == QEvent.Type.ShortcutOverride:
+            # Esc 优先清空搜索框, 不落到主窗口快捷键。
+            if (watched is self.search_edit and self.search_edit.text()
+                    and event.key() == Qt.Key.Key_Escape):
+                event.accept()
+                return True
+            return super().eventFilter(watched, event)
+        if kind != QEvent.Type.KeyPress:
+            return super().eventFilter(watched, event)
+        if watched not in (self.search_edit, self.list, self.list.viewport()):
+            return super().eventFilter(watched, event)
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            # 一次按键只打开一次; 当前项由搜索/载入时选好, 隐藏/空项由 _load 过滤。
+            if not event.isAutoRepeat():
+                self._load()
+            event.accept()
+            return True
+        if (watched is self.search_edit and event.key() == Qt.Key.Key_Escape
+                and self.search_edit.text()):
+            self.search_edit.clear()
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
 
     def _show_all(self):
         with QSignalBlocker(self.search_edit), QSignalBlocker(self.kind_combo):

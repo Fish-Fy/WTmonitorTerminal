@@ -240,6 +240,8 @@ MESSAGES = {
     "热力图叠加": "Heatmap overlay",
     "显示热力图": "Show heatmap",
     "透明度": "Opacity",
+    "热力图透明度": "Heatmap opacity",
+    "底图透明度": "Base map opacity",
     "对比度": "Contrast",
     "红色强度": "Red intensity",
     "蓝色强度": "Blue intensity",
