@@ -108,6 +108,7 @@ class UiPrefs:
     combat_overlay_rows: bool = True
     nearby_death_popup: bool = True
     chat_translation: bool = False
+    online_rating: bool = False      # 联网评分（ThunderSkill），默认关；只存开关，结果不落盘
     show_ticket_eta: bool = True
     window_layout: str = "auto"
     window_geometry: tuple[int, int, int, int] | None = None
@@ -213,6 +214,7 @@ class UiPrefs:
             "combat_overlay_rows": self.combat_overlay_rows,
             "nearby_death_popup": self.nearby_death_popup,
             "chat_translation": self.chat_translation,
+            "online_rating": bool(self.online_rating),
             "show_ticket_eta": self.show_ticket_eta,
             "guard_radius": self.guard_radius,
             "guard_circle": self.guard_circle,
@@ -273,6 +275,7 @@ class UiPrefs:
             p.combat_overlay_rows = _bool(flags.get("combat_overlay_rows"), p.combat_overlay_rows)
             p.nearby_death_popup = _bool(flags.get("nearby_death_popup"), p.nearby_death_popup)
             p.chat_translation = _bool(flags.get("chat_translation"), p.chat_translation)
+            p.online_rating = _bool(flags.get("online_rating"), p.online_rating)
             p.show_ticket_eta = _bool(flags.get("show_ticket_eta"), p.show_ticket_eta)
             p.guard_circle = _bool(flags.get("guard_circle"), p.guard_circle)
             p.ccrp_turn_hint = _bool(flags.get("ccrp_turn_hint"), p.ccrp_turn_hint)

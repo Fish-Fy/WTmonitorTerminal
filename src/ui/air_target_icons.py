@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QPointF, QRectF
-from PySide6.QtGui import QColor, QPainterPath, QPen, QBrush, QTransform
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsItemGroup, QGraphicsPathItem
+from PySide6.QtGui import QColor, QFont, QPainterPath, QPen, QBrush, QTransform
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsItemGroup, QGraphicsPathItem, QGraphicsSimpleTextItem
 
 
 def target_kind(obj) -> str | None:
@@ -175,3 +175,37 @@ def make_target_item(kind: str, color: str) -> QGraphicsItemGroup:
     else:
         raise ValueError(f"未知空战目标图标: {kind}")
     return group
+
+
+def make_zone_ghost(color: str) -> tuple[QGraphicsItemGroup, QGraphicsSimpleTextItem]:
+    """被摧毁战区的残影：虚线圆环 + 斜线，下方挂刷新倒计时。屏幕大小固定。"""
+    group = QGraphicsItemGroup()
+    group.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+    group.setAcceptedMouseButtons(Qt.NoButton)
+    group.setData(0, "zone_ghost")
+    ring = QPainterPath()
+    ring.addEllipse(QPointF(0, 0), 10.5, 10.5)
+    slash = QPainterPath()
+    slash.moveTo(-6, 6)
+    slash.lineTo(6, -6)
+    for path in (ring, slash):
+        _path_item(group, path, stroke="#101010", width=2.6)
+        item = _path_item(group, path, stroke=color, width=1.3)
+        pen = item.pen()
+        pen.setStyle(Qt.DashLine)
+        item.setPen(pen)
+    label = QGraphicsSimpleTextItem()
+    font = QFont()
+    font.setPointSizeF(8.5)
+    font.setBold(True)
+    label.setFont(font)
+    label.setBrush(QBrush(QColor("#f2f2f2")))
+    label.setPen(QPen(QColor("#101010"), 0.7))
+    group.addToGroup(label)
+    return group, label
+
+
+def place_ghost_label(label: QGraphicsSimpleTextItem, text: str) -> None:
+    label.setText(text)
+    rect = label.boundingRect()
+    label.setPos(-rect.width() / 2, 12)

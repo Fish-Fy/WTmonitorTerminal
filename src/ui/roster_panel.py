@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from ..i18n import tr
 from ..agent.mapobj import TEAM_COLORS
+from ..agent.player_rating import rating_tooltip
 from ..agent.roster import STATUS_LABELS, STATUS_ORDER, TEAM_LABELS
 from . import theme
 from .scrolling_text import FRAME_MS, draw_scrolling_text
@@ -112,6 +113,7 @@ class RosterPanel(QWidget):
     alive_only_changed = Signal(bool)        # 主窗口据此把偏好写进 ui_state.json
     highlight_killers_changed = Signal(bool)
     nation_assist_changed = Signal(bool)     # 载具系别辅助识别开关
+    online_rating_changed = Signal(bool)     # 联网评分开关（默认关）
     name_width_changed = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None):
@@ -122,6 +124,8 @@ class RosterPanel(QWidget):
         self._highlight_killers = False
         self._nation_assist = False
         self._nation_locked = False
+        self._online_rating = False
+        self._rating_source = None               # 名字 -> PlayerRating | None
         self._hidden_left = 0
         self._portrait = False
         self._split_teams = False
@@ -159,6 +163,17 @@ class RosterPanel(QWidget):
         row2.addWidget(self.highlight_killers_chk)
         row2.addStretch(1)
         v.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        self.rating_chk = QCheckBox(tr("联网评分"))
+        self.rating_chk.setToolTip(tr("开启后把本局识别到的玩家昵称发送到 ThunderSkill 查询公开战绩，"
+                                      "在昵称后显示 S/A/B/C 评级。默认关闭；结果只保留在本局内存，不写入磁盘。"))
+        self.rating_chk.toggled.connect(self._on_online_rating_toggled)
+        row3.addWidget(self.rating_chk)
+        self.rating_status = QLabel()
+        self.rating_status.setStyleSheet(f"color:{theme.DIM};")
+        row3.addWidget(self.rating_status, 1)
+        v.addLayout(row3)
 
         self.nation_chk = QCheckBox(tr("阵营识别"))
         self.nation_chk.setToolTip(tr("根据载具系别辅助判断未知玩家的阵营（默认关闭）"))
@@ -335,6 +350,36 @@ class RosterPanel(QWidget):
         self.nation_assist_changed.emit(self._nation_assist)
         self._refresh()
 
+    def online_rating(self) -> bool:
+        return self._online_rating
+
+    def set_online_rating(self, enabled: bool, source=None) -> None:
+        """同步联网评分开关和查询结果来源（不触发保存）。"""
+        self._online_rating = bool(enabled)
+        self._rating_source = source if self._online_rating else None
+        self.rating_chk.blockSignals(True)
+        self.rating_chk.setChecked(self._online_rating)
+        self.rating_chk.blockSignals(False)
+        if not self._online_rating:
+            self.rating_status.clear()
+        self._refresh()
+
+    def set_rating_status(self, text: str) -> None:
+        self.rating_status.setText(text if self._online_rating else "")
+
+    def _on_online_rating_toggled(self, value: bool) -> None:
+        self._online_rating = bool(value)
+        if not self._online_rating:
+            self._rating_source = None
+            self.rating_status.clear()
+        self.online_rating_changed.emit(self._online_rating)
+        self._refresh()
+
+    def _rating_for(self, display: str):
+        if not self._online_rating or self._rating_source is None:
+            return None
+        return self._rating_source(display)
+
     def _sync_nation_state(self) -> None:
         locked = bool(getattr(self._roster, "nation_locked", False))
         self._nation_locked = locked
@@ -402,23 +447,28 @@ class RosterPanel(QWidget):
             t = float(st["status_time"])
             status_text += f" {int(t // 60):02d}:{int(t % 60):02d}"
         color = theme.ROSTER_STATUS_COLORS.get(status, theme.DIM)
+        rating = self._rating_for(display)
+        # 联网评分显示在昵称后面，例如「Name [A]」；查询中或失败时不显示。
+        name_text = f"{display} [{rating.badge}]" if rating is not None and rating.badge else display
         if separate:
-            item = QTreeWidgetItem([display, veh, str(count), status_text])
+            item = QTreeWidgetItem([name_text, veh, str(count), status_text])
             item.setTextAlignment(2, Qt.AlignmentFlag.AlignCenter)
             status_column = 3
             self._scroll_text(item, 1, display, veh)
         else:
             kills = tr('击杀 {0}', count)
-            item = QTreeWidgetItem([display, "·".join((kills, veh, status_text))])
+            item = QTreeWidgetItem([name_text, "·".join((kills, veh, status_text))])
             status_column = 1
             self._scroll_text(item, 1, display, veh, kills + "·")
-        self._scroll_text(item, 0, display, display)
+        self._scroll_text(item, 0, display, name_text)
         item.setData(status_column, _STATUS_ROLE, (color, status_label, status_text))
         if separate:
             item.setForeground(status_column, _color(color))
         tip = f"{display} · {veh} · {status_text}"
         if self._nation_assist and r.assisted_by_nation(display):
             tip += '\n' + tr('阵营由载具系别推断，尚未确认')
+        if self._online_rating:
+            tip += '\n' + rating_tooltip(rating)
         # 点选玩家姓名后展开行内载具明细。
         detail = r.kills_detail(display) if hasattr(r, "kills_detail") else []
         for vehicle, n in detail:

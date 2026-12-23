@@ -51,7 +51,9 @@ from ..agent.hudmsg import HudEvent
 from ..agent.telemetry import Attitude, StateSample
 from .overlay import ITEM_LABELS, MapOverlay
 from .settings import DisplaySettings
+from ..agent.zone_respawn import ZONE_KINDS, ZoneRespawnTracker, countdown_text
 from .air_target_icons import (
+    make_zone_ghost, place_ghost_label,
     ground_symbol_kind, make_heading_ring, make_spawn_item, make_target_item, target_kind,
 )
 from .fire_control_marker import FireControlMarker, is_fire_control
@@ -79,6 +81,10 @@ BANNER_STALE = "非实时 · 缓存画面"
 BANNER_EMPTY = "等待实时数据"
 ANNOTATION_OUTLINE_PX = 10.0
 ANNOTATION_FADE_PX = 42.0
+# 出生点剪影靠近淡化：本人图标进入外圈开始变淡，进入内圈降到下限（不完全消失，仍能认出出生点）。
+SPAWN_FADE_INNER_PX = 14.0
+SPAWN_FADE_OUTER_PX = 60.0
+SPAWN_FADE_MIN = 0.18
 PLAYER_LAYER = 42.0
 TEAMMATE_TRAIL_SECONDS = 45.0
 GROUND_BATTLE_AIRCRAFT_TRAIL_SECONDS = 10.0
@@ -523,6 +529,11 @@ class MapView(QGraphicsView):
         # 地图对象图元(每帧重建)
         self._obj_items: list = []
         self._zone_sweeps: list[tuple[QGraphicsPathItem, QPainterPath, QRectF]] = []
+        self._zone_tracker = ZoneRespawnTracker()
+        self._zone_ghost_labels: list = []          # (文字图元, 残影) —— 每秒刷新倒计时
+        self._zone_ghost_timer = QTimer(self)
+        self._zone_ghost_timer.setInterval(1000)
+        self._zone_ghost_timer.timeout.connect(self._tick_zone_ghosts)
         self._zone_sweep_timer = QTimer(self)
         self._zone_sweep_timer.setInterval(50)
         self._zone_sweep_timer.timeout.connect(self._animate_zone_sweeps)
@@ -1400,6 +1411,9 @@ class MapView(QGraphicsView):
         self._clear_bomb_items()
         self._zone_sweep_timer.stop()
         self._zone_sweeps.clear()
+        self._zone_tracker.reset()
+        self._zone_ghost_labels.clear()
+        self._zone_ghost_timer.stop()
         self._fire_control_timer.stop()
         self._fire_control_items.clear()
         self._fire_control_red = True
@@ -1434,6 +1448,7 @@ class MapView(QGraphicsView):
                 it.setOpacity(0.0 if stale and it.data(0) == "teammate_heading" else alpha)
             except RuntimeError:          # C++ 侧已销毁的图元
                 pass
+        self.refresh_spawn_fade()
         self.refresh_annotation_proximity()
         self._set_banner(tr(BANNER_STALE) if stale else None)
 
@@ -1512,6 +1527,10 @@ class MapView(QGraphicsView):
             self._obj_items.extend(self._add_zone(o))
         for o in targets:
             self._obj_items.append(self._add_air_target(o))
+        if not stale and not public_layout:
+            self._zone_tracker.update([(target_kind(o), o.x, o.y) for o in targets
+                                       if target_kind(o) in ZONE_KINDS], monotonic())
+        self._add_zone_ghosts(public_layout)
         for o in fire_controls:
             self._obj_items.append(self._add_fire_control(o))
         if not fire_controls:
@@ -2276,6 +2295,36 @@ class MapView(QGraphicsView):
         self._scene.addItem(item)
         return item
 
+    def _add_zone_ghosts(self, public_layout: bool) -> None:
+        """被摧毁战区留在原位的残影 + 刷新倒计时（随本帧对象一起重建）。"""
+        self._zone_ghost_labels = []
+        ghosts = [] if public_layout else list(self._zone_tracker.ghosts)
+        now = monotonic()
+        for ghost in ghosts:
+            color = TEAM_COLORS["enemy" if ghost.kind == "bombing_point" else "friend"]
+            item, label = make_zone_ghost(color)
+            place_ghost_label(label, tr(countdown_text(ghost.remaining(now))))
+            item.setPos(ghost.x * self._img_w, ghost.y * self._img_h)
+            item.setZValue(11.5)
+            name = tr("敌方轰炸战区") if ghost.kind == "bombing_point" else tr("我方防守战区")
+            item.setToolTip(tr("[{0}] 已摧毁 · 预计刷新倒计时（新战区可能出现在别处）", name))
+            self._scene.addItem(item)
+            self._obj_items.append(item)
+            self._zone_ghost_labels.append((label, ghost))
+        if self._zone_ghost_labels:
+            if not self._zone_ghost_timer.isActive():
+                self._zone_ghost_timer.start()
+        else:
+            self._zone_ghost_timer.stop()
+
+    def _tick_zone_ghosts(self) -> None:
+        now = monotonic()
+        for label, ghost in self._zone_ghost_labels:
+            try:
+                place_ghost_label(label, tr(countdown_text(ghost.remaining(now))))
+            except RuntimeError:          # C++ 侧已销毁的图元
+                pass
+
     @staticmethod
     def _motion_type(obj: MapObj) -> str:
         return f"{obj.type}/{obj.icon.casefold()}" if obj.type == "ground_model" else obj.type
@@ -2500,6 +2549,32 @@ class MapView(QGraphicsView):
         from .marker_icons import marker_pixmap
         return marker_pixmap(type_, 64, outline=outline)
 
+    def refresh_spawn_fade(self) -> None:
+        """本人图标靠近出生点剪影时把剪影调淡，露出下面的地图。
+
+        距离按屏幕像素算，渐变与标点淡化共用 `_annotation_opacity`；非实时帧在 0.55 的基础上再乘。
+        """
+        base = 0.55 if self._objs_stale else 1.0
+        player = self._player_obj
+        near = (player is not None and not self._objs_stale
+                and player.x is not None and player.y is not None)
+        px = player.x * self._img_w if near else 0.0
+        py = player.y * self._img_h if near else 0.0
+        inner = self.px_to_scene(SPAWN_FADE_INNER_PX)
+        outer = self.px_to_scene(SPAWN_FADE_OUTER_PX)
+        for it in self._obj_items:
+            try:
+                if it.data(0) != "spawn":
+                    continue
+                fade = 1.0
+                if near:
+                    pos = it.pos()
+                    distance = math.hypot(pos.x() - px, pos.y() - py)
+                    fade = max(SPAWN_FADE_MIN, _annotation_opacity(distance, inner, outer))
+                it.setOpacity(round(base * fade, 3))
+            except RuntimeError:          # C++ 侧已销毁的图元
+                pass
+
     def refresh_annotation_proximity(self) -> None:
         player = self._player_obj
         if (player is None or self._objs_stale or self._public_layout
@@ -2549,6 +2624,7 @@ class MapView(QGraphicsView):
         """缩放流程的统一入口(名字保持, 调用点都在 _zoom 变化处)。"""
         self._apply_marker_scale()
         self._draw_references()
+        self.refresh_spawn_fade()          # 淡化阈值按屏幕像素算, 缩放后重算
 
     # ---- 方案 ----
     def set_scheme(self, scheme: Scheme | None):

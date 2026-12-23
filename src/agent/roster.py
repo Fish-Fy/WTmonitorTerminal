@@ -30,6 +30,7 @@ from typing import Any, Iterable
 
 from ..i18n import tr
 from .hudmsg import EN_KILL_VERBS, HudEvent, clean_text
+from .squad_tier import CONSCRIPT, LEADER, UNKNOWN, SquadTier, classify_roster, format_br
 from .vehicle_nations import vehicle_nation
 
 # 动词分类: 击杀类 / 伤害类(不算击杀, 但同样是"两端异营"的边)
@@ -804,7 +805,21 @@ class Roster:
     def _fmt_t(self, t: float) -> str:
         return f"{int(t // 60):02d}:{int(t % 60):02d}" if t else "-"
 
-    def _line_for(self, display: str, *, own: bool = False) -> str:
+    def squad_tiers(self) -> tuple[dict[str, SquadTier], float | None]:
+        """本局每个玩家的班长 / 壮丁（只按载具 BR，见 squad_tier.py），以及本局最高 BR。"""
+        return classify_roster(self)
+
+    def squad_counts(self) -> tuple[dict[str, dict[str, int]], float | None]:
+        """{"friend"/"enemy"/"unknown": {班长/壮丁/未知: 人数}}；本人算在 friend。只算不存。"""
+        tiers, top = self.squad_tiers()
+        counts = {side: {label: 0 for label in (LEADER, CONSCRIPT, UNKNOWN)}
+                  for side in ("friend", "enemy", "unknown")}
+        for name, tier in tiers.items():
+            side = self.side_of(name)
+            counts["friend" if side == "me" else side][tier.label] += 1
+        return counts, top
+
+    def _line_for(self, display: str, *, own: bool = False, tier: SquadTier | None = None) -> str:
         """一行 = 昵称 + 击杀数 + 当前载具 + 状态；各载具明细走 `kills_detail()`(悬停)。"""
         st = self.stats(display)
         # 重生中的人当前载具未知: 死时开的那架已是历史, 不再冒充"当前载具"(导出里括注留档)
@@ -818,6 +833,8 @@ class Roster:
             parts.append(tr('被我击落{0}', st['killed_by_me']))
         if st["killed_me"]:
             parts.append(tr('击落我{0}', st['killed_me']))
+        if tier is not None:
+            parts.append(tr('{0} · BR {1}', tr(tier.label), format_br(tier.br)))
         name = tr('{0}（本人）', display) if own else display
         return f"  {name}  [{' · '.join(parts)}]"
 
@@ -831,6 +848,7 @@ class Roster:
 
     def to_text(self) -> str:
         parts: list[str] = []
+        tiers, top = self.squad_tiers()
         displayed = set(self.display_names())
         own = displayed.intersection(self.roster("me"))
         for side, title in TEAM_LABELS.items():
@@ -839,7 +857,8 @@ class Roster:
                 grouped.update(own)
             if grouped:
                 parts.append(f"== {tr(title)} ({len(grouped)}) ==")
-                parts += [self._line_for(name, own=name in own) for name in sorted(grouped, key=str.lower)]
+                parts += [self._line_for(name, own=name in own, tier=tiers.get(name))
+                          for name in sorted(grouped, key=str.lower)]
         unknown_groups = self.by_status("unknown")
         if unknown_groups:
             total = sum(len(v) for v in unknown_groups.values())
@@ -849,5 +868,14 @@ class Roster:
                 if not rows:
                     continue
                 parts.append(f"  -- {tr(STATUS_LABELS[status])} ({len(rows)}) --")
-                parts += [self._line_for(d) for d in sorted(rows, key=str.lower)]
+                parts += [self._line_for(d, tier=tiers.get(d)) for d in sorted(rows, key=str.lower)]
+        if tiers:
+            counts, _top = self.squad_counts()
+            top_text = f"{top:.1f}" if top is not None else "?"
+            parts.append(f"== {tr('班长 / 壮丁（只按载具 BR，本局最高 BR {0}）', top_text)} ==")
+            for side, title in (("friend", "我方"), ("enemy", "敌方"), ("unknown", "未定阵营")):
+                count = counts[side]
+                if any(count.values()):
+                    parts.append("  " + tr('{0}：班长 {1} · 壮丁 {2} · 未知 {3}', tr(title),
+                                            count[LEADER], count[CONSCRIPT], count[UNKNOWN]))
         return "\n".join(parts)

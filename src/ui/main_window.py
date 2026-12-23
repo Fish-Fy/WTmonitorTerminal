@@ -24,6 +24,7 @@ from ..config import Config, save_game_nickname
 from ..i18n import language, map_name, normalize_language, set_language, tr
 from ..agent.poller import Poller
 from ..agent.chat_translation import ChatTranslator
+from ..agent.player_rating import PlayerRatingService
 from ..agent import mapimg
 from ..agent import mapstatics
 from ..agent import task_layout
@@ -190,6 +191,12 @@ class MainWindow(FramelessWindow):
         self._chat_translator = ChatTranslator(self)
         self._chat_translator.translated.connect(self._on_chat_translated)
         self._chat_translator.status_changed.connect(self._on_translation_status)
+        # 联网评分（默认关）：结果只在本局内存，换局即清。
+        rating_agent = f"WTMonitorTerminal/{diagnostic_version}" if diagnostic_version else "WTMonitorTerminal"
+        self._ratings = PlayerRatingService(self, user_agent=rating_agent)
+        self._ratings.rated.connect(self._on_player_rated)
+        self._ratings.status_changed.connect(self._on_rating_status)
+        self._rating_notice = ""
         self.panels: dict[str, CollapsibleBox] = {}
         self._portrait = False
         self._landscape_sidebar_fraction = 0.28
@@ -268,6 +275,8 @@ class MainWindow(FramelessWindow):
         self._reconnect_timer.timeout.connect(self._poll_reconnect)
         if self.ui_prefs.chat_translation:
             self._chat_translator.start()
+        if self.ui_prefs.online_rating:
+            self._ratings.start()
         self._create_poller()
         # 先给实时地图和单位让出磁盘与 CPU，离线启动也会自动整理。
         self._startup_library_timer = QTimer(self)
@@ -281,6 +290,7 @@ class MainWindow(FramelessWindow):
         self.roster_panel.alive_only_changed.connect(self._on_alive_only)
         self.roster_panel.highlight_killers_changed.connect(self._on_highlight_killers)
         self.roster_panel.nation_assist_changed.connect(self._on_nation_assist)
+        self.roster_panel.online_rating_changed.connect(self._on_online_rating)
         self._roster_width_timer = QTimer(self, singleShot=True, interval=300)
         self._roster_width_timer.timeout.connect(self._save_ui_prefs)
         self.roster_panel.name_width_changed.connect(self._on_roster_name_width)
@@ -992,6 +1002,7 @@ class MainWindow(FramelessWindow):
         self.roster_panel.set_nation_assist(self.ui_prefs.nation_assist)
         self.roster_panel.set_alive_only(self.ui_prefs.alive_only)
         self.roster_panel.set_highlight_killers(self.ui_prefs.highlight_killers)
+        self.roster_panel.set_online_rating(self.ui_prefs.online_rating, self._ratings.rating)
         self.roster_panel.set_name_width(self.ui_prefs.roster_name_width)
         self.map_view.set_base_opacity(self.ui_prefs.map_base_opacity)
         self.map_view.settings.guard_circle = self.ui_prefs.guard_circle
@@ -1022,6 +1033,39 @@ class MainWindow(FramelessWindow):
         self._save_ui_prefs()
         self.roster_panel.set_roster(self.roster, self.cfg.identity.my_nick)
         self._update_badges()
+
+    def _on_online_rating(self, value: bool) -> None:
+        """联网评分开关：只保存开关本身；关掉时丢弃本局已查到的结果。"""
+        self.ui_prefs.online_rating = bool(value)
+        self._save_ui_prefs()
+        self._ratings.reset()
+        self._rating_notice = ""
+        if value and not self._ratings.isRunning():
+            self._ratings.start()
+        self.roster_panel.set_online_rating(bool(value), self._ratings.rating)
+        if value:
+            self._ratings.request(self.roster.display_names())
+        self._update_rating_status()
+
+    def _on_player_rated(self, generation: int, _key: str, _rating) -> None:
+        if generation == self._ratings.generation and self.ui_prefs.online_rating:
+            self._roster_dirty = True               # 下一次名单刷新时带上评级
+            self._update_rating_status()
+
+    def _on_rating_status(self, generation: int, text: str) -> None:
+        if generation == self._ratings.generation:
+            self._rating_notice = tr(text) if text else ""
+            self._update_rating_status()
+
+    def _update_rating_status(self) -> None:
+        if not self.ui_prefs.online_rating:
+            self.roster_panel.set_rating_status("")
+            return
+        done, total = self._ratings.progress()
+        text = tr("已查 {0}/{1} 人", done, total) if total else tr("等待识别玩家")
+        if self._rating_notice:
+            text += " · " + self._rating_notice
+        self.roster_panel.set_rating_status(text)
 
     def _on_roster_name_width(self, width: int) -> None:
         if 24 <= width <= 4096 and self.ui_prefs.roster_name_width != width:
@@ -1745,6 +1789,8 @@ class MainWindow(FramelessWindow):
 
     # ---------------- 载具识别(仅本局) ----------------
     def _tick_roster(self):
+        if self.ui_prefs.online_rating and self._ratings.request(self.roster.display_names()):
+            self._update_rating_status()
         if self._roster_dirty:
             self._roster_dirty = False
             self.roster_panel.set_roster(self.roster, self.cfg.identity.my_nick)
@@ -1755,6 +1801,10 @@ class MainWindow(FramelessWindow):
         translator = getattr(self, "_chat_translator", None)
         if translator is not None:
             translator.reset()
+        ratings = getattr(self, "_ratings", None)
+        if ratings is not None:
+            ratings.reset()                          # 联网评分只属于本局
+            self._rating_notice = ""
         if self._combat_overlay is not None:
             self._combat_overlay.clear()
         mirror = getattr(self, "phone_mirror", None)
@@ -1776,6 +1826,8 @@ class MainWindow(FramelessWindow):
         self.roster_panel.set_roster(self.roster, self.cfg.identity.my_nick)
         self.nickname_label.set_title(tr('我：{0}', self.roster.self_display_name()) if self.cfg.identity.my_nick else tr("未设置游戏昵称"))
         self._update_badges()
+        if getattr(self, "_ratings", None) is not None:
+            self._update_rating_status()
 
     def _export_roster(self):
         """只导出人读的 txt(识别结果不再落盘累积)。"""
@@ -2964,6 +3016,11 @@ class MainWindow(FramelessWindow):
             self._retiring_poller.stop()
         self._chat_translator.stop()
         if not self._chat_translator.wait(100):
+            e.ignore()
+            QTimer.singleShot(250, self.close)
+            return
+        self._ratings.stop()
+        if not self._ratings.wait(100):
             e.ignore()
             QTimer.singleShot(250, self.close)
             return
