@@ -350,6 +350,8 @@ MESSAGES = {
     "[火控指定点 SPI] ({0:.3f},{1:.3f})": "[Sensor Point of Interest] ({0:.3f},{1:.3f})",
     "敌方轰炸战区": "Enemy bombing base",
     "我方防守战区": "Friendly base",
+    "待刷新": "Respawn due",
+    "[{0}] 已摧毁 · 预计刷新倒计时（新战区可能出现在别处）": "[{0}] Destroyed · estimated respawn countdown (the new zone may appear elsewhere)",
     "碉堡": "Pillbox",
     "敌方": "Enemies",
     "友方": "Allies",
