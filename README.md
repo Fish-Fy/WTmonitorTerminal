@@ -1,7 +1,7 @@
 <h1 align="center">WTMonitorTerminal · 战雷战术小地图终端</h1>
 
 <p align="center">
-  在副屏或手机上查看《战争雷霆》实时地图，离线标注路线，与队友分享方案。
+  把《战争雷霆》的小地图搬到手机上，飞行时看航向和距离，打完再用历史回放研究路线。
 </p>
 
 <p align="center">
@@ -11,6 +11,8 @@
   <a href="#交流与反馈">QQ 交流群 572188239</a> ·
   <a href="#english">English</a>
 </p>
+
+![手机地图、回放分析与空战指引概览](docs/guide/cover.png)
 
 ## 下载与启动
 
@@ -30,11 +32,29 @@
 
 [查看 v1.2.4 新年更新说明](docs/RELEASE-v1.2.4.md)
 
-- 「地图显示 → 战局地图」可选空地自适应。陆战历史驾驶飞机时，接近陆战区逐渐放大，飞离后恢复全图。本局需载入空陆两张地图。
-- 火控自动导航和全局快捷键默认关闭，只切换终端标记。开启后用 Alt+1 至 Alt+4 选择战区、敌场、友场和清除标记。Shift + 中键精确选点。
-- 手机支持镜像、全图、独立跟车及高清和流畅画质切换。空战地图库支持按模式和 BR 查看任务预览。
-- 点击昵称下方的「分房统计」查看按已识别载具估算的个人历史。联网评分默认关闭，开启后向 ThunderSkill 查询本局已识别的昵称。
-- 在第三方热力图上框选可查看交战来源。狙击点可设置射向扇形，Ctrl+Shift+I 批量导入方案，Ctrl+Shift+E 筛选导出。
+[回放分析](#回放分析) · [战术方案](#离线标点与方案分享) · [手机地图](#手机地图) · [空战导航](#空战导航) · [空地自适应](#空地自适应) · [分房统计](#分房统计)
+
+### 回放分析
+
+**每次经过同一个路口都挨一炮，该先看哪边？** 以废弃工厂为例，打开「地图库 → 废弃工厂 → 回放分析」，在「第三方热力图」上用鼠标左键框住路口，松开就能看到交战连线。
+
+![废弃工厂中框选路口，查看阵亡位置与攻击者之间的连线](docs/guide/replay.png)
+
+| 想弄清什么 | 选择 | 怎么看图 |
+| --- | --- | --- |
+| 经过这里时，炮弹通常从哪儿来？ | 阵亡来源 | 从框内的蓝色方块沿线找到攻击者所在的红圈。 |
+| 如果在这里架炮，通常能打到哪儿？ | 击杀目标 | 从框内的红圈沿线找到目标所在的蓝色方块。 |
+
+悬停在连线上可以单独看一场交战。试着只看同一出生侧的开局几分钟，再按权重（BR）和载具筛选，看看主要威胁方向有没有变化。出生侧由路线推断，时间轴截至最后一次交战。
+
+v1.2.4 内置 **4,006 场陆战历史回放**，覆盖 **56 张地图、277 个任务布局、244,838 条交战记录**。框选统计来自匿名回放，第三方热力图提供背景参考。两者都不会显示当前对局的隐藏敌人。
+
+<details>
+<summary>更新后仍然看见旧数据？</summary>
+
+终端优先读取自定义的 <code>data/replays.zip</code>。把它改名备份后重新进入回放分析，即可使用内置统计。这里不能直接导入游戏原始回放文件。
+
+</details>
 
 ### 实时地图与历史热力图
 
@@ -44,8 +64,6 @@
 | 队友呼叫的位置 | 坐标呼叫会在对应网格闪烁。空袭呼叫带有方位时，地图边缘会显示角度。 |
 | 陆战出生点亮区 | 同阵营重叠区域会合并显示。拖动地图时，斜纹跟随地图移动。部分边界为估算值。 |
 | 历史活动分布 | 在「地图显示」或「地图库」里开启热力图。底图和热力图可分别调整透明度，还能调节对比度及红、蓝两色的强度。 |
-
-在地图库选中地图，切换到「回放分析」，即可查看 56 张地图、277 个任务中的 4,006 场匿名对局。红圆标出击杀位置，蓝方块标出阵亡位置。框选区域可查看交战双方，支持按出生侧、时间、BR 和载具筛选。出生侧根据路线推断，时间轴到最后一次交战为止。
 
 完整便携包内置 **231 张地图**和 **55 张陆战历史热力图**。在「地图库」用中文或英文搜地图，可预览已收录的任务范围、给地图改名、修改分类或合并重复底图。历史热力图来自 [WT-Heatmaps](https://github.com/maxsupermanhd/wt-heatmaps)，只有收录的地图可以叠加。
 
@@ -57,6 +75,78 @@
 2. **绑定任务**　在同一张地图上勾选一个或多个任务共用方案。取消全部勾选后，这套方案适用于该地图的所有任务。
 3. **分享给队友**　点击「复制分享码」。队友先选同一张地图，再点「导入分享码」预览并确认。分享码包含标点、连线和区域，地图、任务绑定、标签和备注留在本地。
 
+例如，在「波兰」给北侧绕行路线标上转弯点，再给狙击点画出射界。调节扇形的朝向、角度和距离，可以标出需要留意的方向。实际视野还要考虑地形和掩体。
+
+<img src="docs/guide/plan.png" width="520" alt="波兰北侧绕行路线和狙击扇形示例">
+
+批量分享时，用 <kbd>Ctrl+Shift+E</kbd> 筛选导出，队友用 <kbd>Ctrl+Shift+I</kbd> 预览并导入。完整方案会保留任务绑定、标签和备注，分享前请检查私人内容。
+
+### 手机地图
+
+**电脑放大看街角，手机看整张图。** 将电脑和手机接入同一局域网，在电脑端开启「手机显示」（默认关闭），用手机扫码或在浏览器打开面板中的地址。手机端只读，无需安装应用。
+
+| 手机视角 | 适合什么时候用 |
+| --- | --- |
+| 镜像 | 想同步查看电脑视口和飞行仪表。 |
+| 全图 | 电脑放大局部时，仍想看到其他占领区和队友的位置。 |
+| 跟随玩家 | 开车时让地图跟着自己走。单指拖动可暂停，点「恢复跟随」回到自己。 |
+
+<img src="docs/guide/phone.png" width="580" alt="手机浏览器中镜像、全图和跟随玩家三种视角">
+
+支持横屏、全屏、双指缩放和断线重连。网络不稳时，在「⋯」中把「高清」切到「流畅」。电脑和手机可分别选图，例如电脑随飞机切到空战图，手机固定显示陆战图。
+
+<details>
+<summary>只想查地图？在小黑盒小程序工坊搜索「战雷战术地图」</summary>
+
+小程序可独立浏览地图、查看历史热力图和交战连线、编辑战术方案。无需连接电脑。需要查看当前对局时，请使用上面的手机浏览器方式。
+
+<img src="docs/guide/heybox.png" width="480" alt="小黑盒战雷战术地图的回放分析和方案编辑">
+
+</details>
+
+### 空战导航
+
+**选中轰炸目标。** 驾驶飞机时，在终端实时地图上用中键点选轰炸战区或机场。想指定旁边的空地，按住 <kbd>Shift</kbd> 再点中键即可跳过吸附。根据水平距离和左右偏角修正航向，偏差不超过 1° 时会提示「已对准」。
+
+**返航时对正跑道。** 选中友方机场后，先跟着指引飞向进场点，再朝跑道入口调整方向。指引只提供水平方向，高度、速度和下滑角需自行判断。
+
+| 对准轰炸战区 | 返航进场 |
+| --- | --- |
+| ![目标距离与对准提示模拟演示](docs/guide/target.png) | ![进场点与跑道入口模拟演示](docs/guide/return.png) |
+
+在「地图显示」里可以分别开启自动导航和全局快捷键，**两项默认关闭**。终端只切换自己的标记，不控制飞机、不投弹，也不会改动游戏内指定点。
+
+| 默认快捷键 | Alt + 1 | Alt + 2 | Alt + 3 | Alt + 4 |
+| --- | --- | --- | --- | --- |
+| 操作 | 轰炸战区 | 敌方机场 | 友方机场 | 清除标记 |
+
+首次选择最近目标，再按可循环切换。也可以自定义按键或指定目标编号。开启自动切换后，接近攻击目标可转向友方机场，接近跑道后可再选下一目标。切换依据是水平距离，终端无法确认是否已投弹或完成补给。目标消失后也可自动换点。
+
+<details>
+<summary>起飞前查看空战任务、候选轰炸区和飞行仪表</summary>
+
+在「地图库 → 空战」按模式和 BR 筛选 **355 条任务、799 套布局预览**，查看机场、跑道、空中出生点和候选轰炸区。预览档位不能确定当前服务器的匹配范围。实战中的战区补刷时间为估算值，候选位置不参与自动选点。
+
+「飞行仪表」提供两种姿态仪，其中一种保持地平线水平，让飞机图标随姿态倾斜。缺少地平仪读数时会标注「≈估算」。
+
+<img src="docs/guide/flight.png" width="580" alt="空战任务预览和两种姿态仪">
+
+</details>
+
+### 空地自适应
+
+陆战历史换上飞机后，在「地图显示 → 战局地图」选择「空地自适应」。接近陆战区时，飞得越快，地图越早开始放大。飞离后恢复空域全图，友方机场出屏时，地图边缘会提示方向和距离。
+
+<img src="docs/guide/adaptive.gif" width="480" alt="从空域全图逐渐放大到陆战区的模拟演示">
+
+电脑和手机镜像可分别设置。本局需要载入空、陆两张图，缺图时可在游戏里切换一次地图。手动缩放或拖图后，在「视角」中点「恢复空地自适应」。
+
+### 分房统计
+
+**最近到底当了几次壮丁？** 点击昵称下方的「分房统计」，按载具、国家、权重、日期、空陆战和街机或历史模式筛选。试着固定同一辆车和同一种模式，再比较不同时间段的分房比例。
+
+与全场已识别的最高 BR 相比，持平、低一档、低两档、低三档及以上分别计为大班长、小班长、小壮丁、大壮丁。载具识别不全时结果可能有偏差，尤其是空战街机。带星号的模式由终端推定，右键该局可更正并重算。
+
 ### 本局载具识别与战斗提示
 
 - **本局名单**　终端从中英文战斗消息中识别玩家和载具，按敌我分组并统计击杀。自己列在「我方」，有战队前缀时优先显示完整昵称。可高亮本局击毁过你的玩家，直到对局结束。
@@ -64,15 +154,9 @@
 - **战斗提示**　可显示连杀、附近队友阵亡和交战车型。连杀只统计真人玩家击杀。在「面板设置 → 战斗提示 → 弹窗位置与大小」选择显示器、调整位置，输入 **50%–200%** 的缩放比例即可实时预览。
 - **陆战剩余时间**　终端结合已识别的双方名单和地图可见单位估算剩余时间。名单不完整时，估算会有偏差。
 - **聊天翻译**　可将非中文聊天翻译为中文。默认关闭，开启后待翻译文本会发送给你选择的翻译服务。
+- **玩家评分**　默认关闭。开启后会将已识别的玩家昵称发送给 ThunderSkill 查询战绩。
 
-### 飞行仪表与手机副屏
-
-「载具状态显示」提供两种姿态仪样式，其中一种让地平线保持水平、飞机图标随姿态倾斜。缺少地平仪读数时，推算出的姿态会标注「≈估算」。空战实时地图支持用鼠标中键设置终端火控点，显示水平距离和航迹角差。
-
-**电脑看空战图，手机保留陆战图。** 电脑和手机可分别选择「固定陆战地图」「固定空战地图」或「跟随载具」。例如，切换到飞机后，电脑可以跟随载具切图，手机仍显示地面队友的位置。
-
-1. 将手机和电脑接入同一局域网，在终端开启「手机显示」（默认关闭）。
-2. 用手机浏览器打开面板列出的局域网地址，即可只读查看地图、标点、轨迹和载具名单。支持拖动、双指缩放和断线自动重连。
+<img src="docs/guide/alerts.png" width="540" alt="连杀、附近队友阵亡和交战方向提示示例">
 
 ## 常见问题
 
@@ -155,11 +239,15 @@ Already using the portable app? Select **Check for updates**. The updater can re
 
 ### Main features
 
+[Replay screenshots](#回放分析) · [Phone views](#手机地图) · [Flight guidance](#空战导航) · [Adaptive map demo](#空地自适应) · [BR history](#分房统计)
+
 [Read the v1.2.4 release notes](docs/RELEASE-v1.2.4.md)
 
 - Adaptive maps in Ground RB, independent phone views, mission previews by BR and local BR history.
 - Optional hotkeys and navigation switch terminal markers only. Optional ratings send identified nicknames to ThunderSkill. All three options are off by default.
 - Select engagements on historical heatmaps, draw firing sectors and import or export plans in batches.
+
+Middle-click a bombing zone or airfield to see horizontal distance and heading guidance. Shift + middle-click skips snapping. With global hotkeys enabled, Alt + 1 through 4 select a bombing zone, enemy airfield, friendly airfield, or clear the marker, respectively. Return guidance points to the approach fix first and then the runway threshold. You control altitude, speed and weapon release throughout.
 
 #### Live map and historical heatmaps
 
@@ -170,7 +258,7 @@ Already using the portable app? Select **Check for updates**. The updater can re
 | Ground spawn detection zones | Overlapping zones on the same side appear as one area. Hatching moves with the map as you pan. Some boundaries are estimates. |
 | Historical activity | Enable the heatmap in **Map display** or **Map library**. Adjust base map and heatmap opacity separately, then tune contrast and the intensity of each color. |
 
-Select a map and open Replay Analysis to explore 4,006 anonymized battles across 56 maps and 277 missions. Drag over an area to see both ends of engagements. Filter by spawn side, time, BR or vehicle. Spawn sides are inferred and the timeline ends at the last recorded engagement.
+Select a map and open Replay Analysis to explore 244,838 engagements from 4,006 anonymized battles across 56 maps and 277 missions. Drag over an area to see both ends of engagements. Filter by spawn side, time, BR or vehicle. Spawn sides are inferred and the timeline ends at the last recorded engagement.
 
 The portable package includes **231 maps** and **55 historical ground battle heatmaps** from [WT-Heatmaps](https://github.com/maxsupermanhd/wt-heatmaps). Search the library in English or Chinese, preview known mission boundaries, rename and categorize maps, or merge duplicate entries.
 
@@ -194,10 +282,10 @@ Keep several plans for one map. For example, save common meeting points in one p
 
 Choose either of two attitude indicators under **Flight instruments**. One keeps the horizon level while the aircraft symbol banks. When direct readings are unavailable, the panel labels estimated attitudes **EST**. Middle-click the live air map to place a terminal fire-control marker with horizontal distance and ground-track deviation.
 
-The PC and phone can each use **Follow vehicle**, **Use ground map**, or **Use air map**. For example, keep the ground map on your phone while the desktop switches to the air map when you fly.
+The PC and phone can each use **Follow vehicle**, **Use ground map**, **Use air map**, or **Adaptive map**. For example, keep the ground map on your phone while the desktop switches to the air map when you fly.
 
 1. Connect both devices to the same local network and enable **Phone view** on the desktop. It is off by default.
-2. Open the address shown in the panel in your phone browser. The read-only view shows the map, markers, trails, and roster. It supports panning, pinch-to-zoom, and automatic reconnection.
+2. Open the address shown in the panel in your phone browser. The read-only view shows the map, markers, trails, and roster. It supports panning, pinch-to-zoom, and automatic reconnection. Choose Mirror for the desktop viewport, Full map for an overview, or Follow player to track your vehicle independently.
 
 ### Frequently asked questions
 
