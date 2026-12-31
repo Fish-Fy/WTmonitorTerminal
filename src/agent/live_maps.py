@@ -6,7 +6,7 @@ from .mapinfo import MapInfo
 from .mapobj import MapObj
 
 
-MAP_MODES = {"follow": "跟随载具", "ground": "固定陆战地图", "air": "固定空战地图"}
+MAP_MODES = {"follow": "跟随载具", "ground": "固定陆战地图", "air": "固定空战地图", "adaptive": "空地自适应"}
 HUD_MAP = {0: "air", 1: "ground"}
 LIVE_FRAME_SEC = 2.0
 
@@ -173,9 +173,23 @@ class LiveMaps:
         self.checked_at = float("-inf")
 
     def select(self, mode, vehicle):
-        if mode == "follow":
+        if mode in ("follow", "adaptive"):
             return self.by_kind.get(vehicle, self.by_kind.get(self.vehicle, self.current))
         return self.by_kind.get(mode)
+
+    def adaptive_ground(self, mode, target, vehicle, roster):
+        if (mode != "adaptive" or target is None or target.kind != "air"
+                or vehicle not in ("air", "unknown") or self.vehicle != "air"):
+            return None
+        # 两套本局 HUD 是陆战证据。难度沿用分房判定，手动更正优先。
+        mode_hint = roster.mode_override or ("ground_ab" if roster.arcade else "ground_rb")
+        if mode_hint != "ground_rb":
+            return None
+        ground = self.by_kind.get("ground")
+        if (ground and target.public_level and ground.public_level
+                and target.public_level != ground.public_level):
+            return None
+        return ground
 
     def observe(self, objects, checked, now):
         if checked and not self.ground_battle:

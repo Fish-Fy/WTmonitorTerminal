@@ -28,7 +28,7 @@ import time
 from pathlib import Path
 
 from . import mapimg
-from .mapobj import MapObj
+from .mapobj import MapObj, spawn_type
 
 log = logging.getLogger(__name__)
 
@@ -53,10 +53,6 @@ def _is_zone(o: MapObj) -> bool:
     return getattr(o, "type", "") == "capture_zone" or getattr(o, "icon", "") == "capture_zone"
 
 
-def _is_spawn(o: MapObj) -> bool:
-    return str(getattr(o, "type", "")).startswith("respawn_base")
-
-
 def extract(objs) -> list[dict]:
     """从一帧地图对象里只挑**静态要素**（占领区 / 出生点 / 自己），其它一律丢掉。"""
     items: list[dict] = []
@@ -79,10 +75,14 @@ def extract(objs) -> list[dict]:
             if o.zone_contested:
                 zone["contested"] = True
             items.append(zone)
-        elif _is_spawn(o):
-            items.append({"k": "spawn", "x": x, "y": y,
-                          "type": str(getattr(o, "type", "") or ""),
-                          "side": str(getattr(o, "side", "") or "")})
+        elif kind := spawn_type(o):
+            spawn = {"k": "spawn", "x": x, "y": y, "type": kind,
+                     "side": str(getattr(o, "side", "") or "")}
+            if kind in ("respawn_base_fighter", "respawn_base_bomber"):
+                dx, dy = getattr(o, "dx", 0), getattr(o, "dy", 0)
+                if dx or dy:
+                    spawn.update(dx=dx, dy=dy)
+            items.append(spawn)
         elif getattr(o, "is_player", False):
             items.append({"k": "player", "x": x, "y": y,
                           "type": str(getattr(o, "type", "") or "ground_model")})
@@ -117,7 +117,14 @@ def to_objects(items) -> list[MapObj]:
                                zone_id=zone_id,
                                zone_label=str(it.get("label") or "")))
         elif kind == "spawn":
+            try:
+                dx, dy = float(it.get("dx", 0)), float(it.get("dy", 0))
+                if not math.isfinite(dx) or not math.isfinite(dy):
+                    dx = dy = 0.0
+            except (TypeError, ValueError, OverflowError):
+                dx = dy = 0.0
             objs.append(MapObj(type=str(it.get("type") or "respawn_base_tank"),
+                               dx=dx, dy=dy,
                                color=SPAWN_COLORS.get(side, SPAWN_DEFAULT), x=x, y=y))
         elif kind == "player":
             objs.append(MapObj(type=str(it.get("type") or "ground_model"), icon="player",

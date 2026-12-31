@@ -5,17 +5,66 @@
   const label = (key, value) => value === undefined ? labels[key] : labels[key].replace("{0}", () => String(value));
   let image = $("map");
   const stage = $("stage");
-  let source, snapshot = {}, newest = 0, loading = false, pending = 0, connected = false, generation = 0;
+  let source, snapshot = {}, newest = 0, loading = false, pending = null, connected = false, generation = 0;
   let lastMessage = 0, lastFrame = 0, lastScene = null, frameTimer, scale = 1, pan = {x: 0, y: 0};
   let rosterSignature = "", hideLeftOverride = null, highlightOverride = null;
   const expandedPlayers = new Set(), collapsedGroups = new Set();
   const pointers = new Map();
-  let frameSize = {width: 0, height: 0};
+  let frameSize = {width: 0, height: 0}, lastFit;
+  let view = "mirror", followZoom = 2.7, paused = false, player = null, dragStart = null;
+  let zoomTimer, tapStart = null, lastTap = null, lite = false;
+  try {
+    const saved = JSON.parse(localStorage.getItem("wt.phoneView"));
+    lite = saved?.lite === true;
+    if (["mirror", "whole", "follow"].includes(saved?.view)) view = saved.view;
+    if (saved?.zoom >= 1 && saved.zoom <= 6) followZoom = Number(saved.zoom);
+  } catch (_) { /* 隐私模式允许仅保留当前页面设置。 */ }
+  function saveView() {
+    try { localStorage.setItem("wt.phoneView", JSON.stringify({view, zoom: followZoom, lite})); } catch (_) {}
+  }
+  const following = () => view === "follow" && !paused;
+  function showView() {
+    $("hd").setAttribute("aria-pressed", String(!lite));
+    $("lite").setAttribute("aria-pressed", String(lite));
+    for (const id of ["mirror", "whole", "follow"]) {
+      $(id).setAttribute("aria-pressed", String(view === id && !paused));
+    }
+    $("follow").classList.toggle("paused", paused);
+    $("resume-follow").hidden = !paused;
+    $("follow").querySelector("span").textContent = label(paused ? "resume" : "follow");
+  }
+  function chooseView(mode) {
+    const switchStream = (view === "mirror") !== (mode === "mirror");
+    view = mode;
+    paused = false;
+    clearGesture();
+    $("zoom-level").hidden = true;
+    showView();
+    saveView();
+    if (switchStream) {
+      clearImage();
+      connect();
+    }
+    reset();
+    updateFrameStatus();
+  }
+  for (const id of ["mirror", "whole", "follow"]) $(id).onclick = () => chooseView(id);
+  $("resume-follow").onclick = () => { if (paused) chooseView("follow"); };
+  // 拖图后快速松指，浏览器可能不合成 click。两个恢复入口都支持直接抬指。
+  for (const button of [$("resume-follow"), $("follow")]) {
+    button.onpointerup = event => {
+      if (paused && event.pointerType === "touch" && event.isPrimary &&
+          button.contains(document.elementFromPoint(event.clientX, event.clientY))) {
+        chooseView("follow");
+      }
+    };
+  }
+  showView();
   function fittedImageSize() {
     const width = stage.clientWidth, height = stage.clientHeight;
     const sourceWidth = frameSize.width || snapshot.frame_width || width || 1;
     const sourceHeight = frameSize.height || snapshot.frame_height || height || 1;
-    const ratio = Math.max(width / sourceWidth, height / sourceHeight);
+    const ratio = Math.min(width / sourceWidth, height / sourceHeight);
     return {width: sourceWidth * ratio, height: sourceHeight * ratio};
   }
   function stagePoint(event) {
@@ -26,8 +75,24 @@
   }
   function transform() {
     const fitted = fittedImageSize();
-    const maxX = Math.max(0, (fitted.width * scale - stage.clientWidth) / 2);
-    const maxY = Math.max(0, (fitted.height * scale - stage.clientHeight) / 2);
+    if (!fitted.width || !fitted.height) return;
+    // 旋转、切换全屏或收起名单时保持当前观察点的地图坐标。
+    if (lastFit && scale > 1) {
+      pan.x *= fitted.width / lastFit.width;
+      pan.y *= fitted.height / lastFit.height;
+    }
+    lastFit = fitted;
+    if (following() && player) {
+      scale = followZoom;
+      pan.x = (.5 - player[0]) * fitted.width * scale;
+      pan.y = (.5 - player[1]) * fitted.height * scale;
+    }
+    const limit = (size, available) => {
+      const excess = size * scale - available;
+      return excess > 0 ? excess / 2 + (following() ? 24 : 0) : 0;
+    };
+    const maxX = limit(fitted.width, stage.clientWidth);
+    const maxY = limit(fitted.height, stage.clientHeight);
     pan.x = Math.max(-maxX, Math.min(maxX, pan.x));
     pan.y = Math.max(-maxY, Math.min(maxY, pan.y));
     image.style.width = `${fitted.width}px`;
@@ -35,13 +100,27 @@
     image.style.transform = `translate(-50%,-50%) translate(${pan.x}px,${pan.y}px) scale(${scale})`;
   }
   function reset() { scale = 1; pan = {x: 0, y: 0}; transform(); }
+  function showZoom() {
+    $("zoom-level").textContent = scale.toFixed(1) + "×";
+    $("zoom-level").hidden = false;
+    clearTimeout(zoomTimer);
+    zoomTimer = setTimeout(() => { $("zoom-level").hidden = true; }, 1200);
+  }
   function zoom(factor, point) {
     const old = scale;
+    if (following()) {
+      followZoom = Math.max(1, Math.min(6, followZoom * factor));
+      scale = followZoom;
+      transform();
+      showZoom();
+      return;
+    }
     scale = Math.max(1, Math.min(6, scale * factor));
     const x = point ? point.x - stage.clientWidth / 2 : 0;
     const y = point ? point.y - stage.clientHeight / 2 : 0;
     pan = {x: x - (x - pan.x) * scale / old, y: y - (y - pan.y) * scale / old};
     transform();
+    showZoom();
   }
   function geometry() {
     const values = [...pointers.values()];
@@ -49,27 +128,73 @@
     return {point: {x: (values[0].x + values[1].x) / 2, y: (values[0].y + values[1].y) / 2},
             distance: Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y)};
   }
+  function clearGesture() {
+    pointers.clear();
+    dragStart = tapStart = lastTap = null;
+  }
+  const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   stage.addEventListener("pointerdown", event => {
+    if (event.target.closest("button") || event.button !== 0) return;
     stage.setPointerCapture(event.pointerId);
-    pointers.set(event.pointerId, stagePoint(event));
+    const point = stagePoint(event);
+    pointers.set(event.pointerId, point);
+    dragStart = pointers.size === 1 ? point : null;
+    tapStart = dragStart && {point, time: event.timeStamp};
+    if (!tapStart) lastTap = null;
   });
   stage.addEventListener("pointermove", event => {
     if (!pointers.has(event.pointerId)) return;
     const before = geometry();
     pointers.set(event.pointerId, stagePoint(event));
     const after = geometry();
+    if (tapStart && distance(after.point, tapStart.point) >= 8) tapStart = lastTap = null;
     if (before.distance && after.distance) zoom(after.distance / before.distance, before.point);
+    if (following()) {
+      if (pointers.size !== 1 || !dragStart || distance(after.point, dragStart) < 8) return;
+      paused = true;
+      before.point = dragStart;
+      showView();
+      updateFrameStatus();
+    }
     pan.x += after.point.x - before.point.x; pan.y += after.point.y - before.point.y;
     transform();
   });
   for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
-    stage.addEventListener(name, event => pointers.delete(event.pointerId));
+    stage.addEventListener(name, event => {
+      if (!pointers.delete(event.pointerId)) return;
+      dragStart = pointers.size === 1 ? geometry().point : null;
+      if (name === "pointerup" && tapStart && event.timeStamp - tapStart.time < 280 &&
+          distance(stagePoint(event), tapStart.point) < 8) {
+        if (lastTap && event.timeStamp - lastTap.time < 340 && distance(lastTap.point, tapStart.point) < 30) {
+          const current = following() ? followZoom : scale;
+          zoom((current > 1.05 ? 1 : 2.7) / current, tapStart.point);
+          lastTap = null;
+        } else lastTap = {point: tapStart.point, time: event.timeStamp};
+      } else lastTap = null;
+      tapStart = null;
+      if (following()) saveView();
+    });
   }
-  stage.addEventListener("wheel", event => { event.preventDefault(); zoom(event.deltaY < 0 ? 1.15 : 1 / 1.15, stagePoint(event)); }, {passive:false});
-  $("zoom-in").onclick = () => zoom(1.3);
-  $("zoom-out").onclick = () => zoom(1 / 1.3);
-  $("reset").onclick = reset;
+  stage.addEventListener("wheel", event => {
+    event.preventDefault();
+    zoom(event.deltaY < 0 ? 1.15 : 1 / 1.15, stagePoint(event));
+    if (following()) saveView();
+  }, {passive:false});
+  $("zoom-in").onclick = () => { zoom(1.3); saveView(); };
+  $("zoom-out").onclick = () => { zoom(1 / 1.3); saveView(); };
+  $("reset").onclick = () => {
+    if (view === "follow") followZoom = 2.7;
+    chooseView(view);
+  };
   const mapTools = $("map-tools");
+  for (const id of ["hd", "lite"]) $(id).onclick = () => {
+    mapTools.open = false;
+    if (lite === (id === "lite")) return;
+    lite = id === "lite";
+    showView();
+    saveView();
+    connect();
+  };
   document.addEventListener("click", event => { if (!mapTools.contains(event.target)) mapTools.open = false; });
   document.addEventListener("keydown", event => { if (event.key === "Escape") mapTools.open = false; });
   $("focus").onclick = () => {
@@ -91,8 +216,13 @@
   function layout() {
     const portrait = window.innerHeight > window.innerWidth;
     const mobile = window.matchMedia("(pointer: coarse)").matches || window.innerWidth <= 820;
-    document.body.classList.toggle("landscape-fallback", fullscreenActive && portrait && mobile);
-    pointers.clear();
+    const rotated = fullscreenActive && portrait && mobile;
+    document.body.classList.toggle("landscape-fallback", rotated);
+    document.body.classList.toggle("landscape", rotated || !portrait);
+    const width = rotated ? window.innerHeight : window.innerWidth;
+    const height = rotated ? window.innerWidth : window.innerHeight;
+    document.body.classList.toggle("wide", width >= 520 && width >= height * 1.55);
+    clearGesture();
     requestAnimationFrame(transform);
   }
   async function lockLandscape() {
@@ -145,6 +275,7 @@
   window.addEventListener("resize", layout);
   screen.orientation?.addEventListener?.("change", layout);
   syncFullscreen();
+  new ResizeObserver(transform).observe(stage);
   const rank = {alive: 0, killed: 1, unknown: 2, left: 3};
   const compareNames = (a, b) => {
     const first = a.name.toLocaleLowerCase(), second = b.name.toLocaleLowerCase();
@@ -281,85 +412,173 @@
   $("search").addEventListener("input", renderRoster);
   $("hide-left").addEventListener("change", event => { hideLeftOverride = event.target.checked; renderRoster(); });
   $("highlight-killers").addEventListener("change", event => { highlightOverride = event.target.checked; renderRoster(); });
+  let reconnectTimer, retries = 0, startedAt = 0, lastBattle = null, loadingImage, displayedUrl;
   function connection(ok) {
     connected = ok;
     $("connection").textContent = label(ok ? "connected" : "reconnecting");
     $("connection").className = `badge ${ok ? "connected" : "disconnected"}`;
     document.body.classList.toggle("disconnected-map", !ok);
-    if (!ok) $("frame-status").textContent = label("disconnected");
+    $("retry").hidden = ok;
+    updateFrameStatus();
   }
-  function loadFrame(revision) {
-    if (revision <= newest) return;
-    pending = Math.max(pending, revision);
+  function updateFrameStatus() {
+    const delayed = Date.now() - (lastFrame || startedAt) > 5000;
+    const key = !connected ? "disconnected" : delayed ? "delayedHold" :
+      snapshot.planning ? "planning" : following() && !player ? "waitingPlayer" :
+      !lastFrame ? "waitingFrame" : snapshot.stale ? "cached" : "live";
+    $("frame-status").textContent = label(key);
+  }
+  function cancelFrame() {
+    generation += 1;
+    newest = 0;
+    displayedUrl = null;
+    pending = null;
+    loading = false;
+    clearTimeout(frameTimer);
+    if (loadingImage) {
+      loadingImage.onload = loadingImage.onerror = null;
+      loadingImage.removeAttribute("src");
+      loadingImage = null;
+    }
+  }
+  function clearImage() {
+    cancelFrame();
+    image.hidden = true;
+    $("empty").hidden = false;
+    player = null;
+    lastFrame = 0;
+    frameSize = {width: 0, height: 0};
+    lastFit = null;
+  }
+  function loadFrame(frame) {
+    const revision = frame.frame_rev;
+    if (!revision || revision <= newest || revision < (pending?.frame_rev || 0)) return;
+    const overview = view !== "mirror" && frame.has_map;
+    if (overview && !frame.overview_rev) return;
+    if (!overview && frame.mirror_rev === 0) return;
+    const url = overview ? `/overview.jpg?v=${frame.overview_rev}` : `/frame.jpg?v=${frame.mirror_rev ?? revision}`;
+    pending = frame;
     if (loading) return;
+    function displayFrame() {
+      displayedUrl = url;
+      lastFrame = Date.now();
+      newest = revision;
+      player = overview && !frame.stale && !frame.planning ? frame.player : null;
+      transform();
+      updateFrameStatus();
+    }
+    if (url === displayedUrl) {
+      displayFrame();
+      return;
+    }
     loading = true;
-    const requested = pending, currentGeneration = generation, next = new Image();
+    const currentGeneration = generation, next = new Image();
+    loadingImage = next;
     const failed = () => {
       if (currentGeneration !== generation) return;
       clearTimeout(frameTimer);
       loading = false;
+      loadingImage = null;
       next.onload = next.onerror = null;
-      next.src = "";
+      next.removeAttribute("src");
       $("frame-status").textContent = label("retrying");
+      if (pending.frame_rev > revision) loadFrame(pending);
     };
     frameTimer = setTimeout(failed, 5000);
     next.onload = () => {
       if (currentGeneration !== generation) return;
       clearTimeout(frameTimer);
-      lastFrame = Date.now();
       next.onload = next.onerror = null;
-      if (requested > newest) {
-        newest = requested;
-        frameSize = {width: next.naturalWidth, height: next.naturalHeight};
-        next.id = image.id;
-        next.alt = image.alt;
-        next.draggable = false;
-        image.replaceWith(next);
-        image = next;
-        $("empty").hidden = true;
-        transform();
-      }
+      loadingImage = null;
+      frameSize = {width: next.naturalWidth, height: next.naturalHeight};
+      $("app").style.setProperty("--map-ratio", String(frameSize.width / frameSize.height));
+      next.id = image.id;
+      next.alt = image.alt;
+      next.draggable = false;
+      image.replaceWith(next);
+      image = next;
+      $("empty").hidden = true;
+      displayFrame();
       loading = false;
-      if (pending > requested) loadFrame(pending);
+      if (pending.frame_rev > revision) loadFrame(pending);
     };
     next.onerror = failed;
-    next.src = `/frame.jpg?v=${requested}`;
+    next.src = url;
   }
   function apply(message) {
-    lastMessage = Date.now(); connection(true);
+    lastMessage = Date.now();
+    retries = 0;
+    if (!connected) connection(true);
     if (message.kind === "snapshot" || message.kind === "frame") {
+      const rosterChanged = message.roster !== undefined ||
+        message.roster_options?.hide_left !== snapshot.roster_options?.hide_left ||
+        message.roster_options?.highlight_killers !== snapshot.roster_options?.highlight_killers;
+      message.roster ??= snapshot.roster;
       snapshot = message;
       document.body.classList.toggle("stale-map", Boolean(snapshot.stale));
-      if (lastScene !== snapshot.scene) { lastScene = snapshot.scene; reset(); }
+      if (lastScene !== snapshot.scene || lastBattle !== snapshot.battle_rev) {
+        if (lastBattle !== snapshot.battle_rev) expandedPlayers.clear();
+        clearGesture();
+        lastScene = snapshot.scene;
+        lastBattle = snapshot.battle_rev;
+        paused = false;
+        showView();
+        clearImage();
+        reset();
+      }
       const sceneLabel = snapshot.scene_label || snapshot.scene || label("map");
       $("scene").textContent = sceneLabel;
       $("scene").title = sceneLabel;
       $("mode").hidden = !snapshot.planning;
-      $("frame-status").textContent = label(lastFrame && Date.now() - lastFrame > 5000 ? "delayed" : snapshot.planning ? "planning" : snapshot.stale ? "cached" : "live");
+      updateFrameStatus();
+      if (rosterChanged) renderRoster();
+      loadFrame(snapshot);
+    } else if (message.kind === "reset") {
+      clearImage();
+      snapshot.roster = {};
+      snapshot.banner = "";
+      expandedPlayers.clear();
       renderRoster();
-      if (snapshot.frame_rev) loadFrame(snapshot.frame_rev);
-    } else if (message.kind === "reset") { snapshot.roster = {}; snapshot.banner = ""; expandedPlayers.clear(); renderRoster(); }
-    else if (message.kind === "threat") { snapshot.banner = message.banner; snapshot.banner_at = message.banner_at; }
+    } else if (message.kind === "threat") { snapshot.banner = message.banner; snapshot.banner_at = message.banner_at; }
     $("threat").textContent = snapshot.banner || "";
     $("threat").hidden = !snapshot.banner || Date.now() / 1000 - (snapshot.banner_at || 0) > 10;
   }
-  function connect() {
-    if (source) source.close();
-    // 服务重开时帧编号会从零开始；新快照必须能替换旧画面。
-    generation += 1; newest = 0; pending = 0; loading = false;
-    clearTimeout(frameTimer);
-    source = new EventSource("/api/stream");
-    source.onmessage = event => { try { apply(JSON.parse(event.data)); } catch (error) { console.warn("Invalid mirror message", error); } };
-    source.onerror = () => { connection(false); clearTimeout(frameTimer); generation += 1; newest = 0; pending = 0; loading = false; };
+  function disconnect() {
+    clearTimeout(reconnectTimer);
+    if (source) {
+      source.onmessage = source.onerror = null;
+      source.close();
+      source = null;
+    }
+    cancelFrame();
   }
+  function retry() {
+    disconnect();
+    connection(false);
+    if (!document.hidden) reconnectTimer = setTimeout(connect, Math.min(8000, 800 * 2 ** retries++));
+  }
+  function connect() {
+    disconnect();
+    if (document.hidden) return;
+    startedAt = lastMessage = Date.now();
+    const stream = view === "mirror" ? "/api/stream?compact=1" : "/api/stream?view=map&compact=1";
+    source = new EventSource(stream + (lite ? "&quality=lite" : ""));
+    source.onmessage = event => {
+      try { apply(JSON.parse(event.data)); } catch (error) { console.warn("Invalid mirror message", error); }
+    };
+    source.onerror = retry;
+  }
+  $("retry").onclick = connect;
+  window.addEventListener("online", connect);
   document.addEventListener("visibilitychange", () => {
-    pointers.clear();
-    if (document.hidden) source?.close(); else connect();
+    clearGesture();
+    if (document.hidden) disconnect(); else connect();
   });
   setInterval(() => {
-    if (connected && Date.now() - lastMessage > 5000) connection(false);
-    if (!document.hidden && connected && pending > newest && !loading) loadFrame(pending);
-    if (connected && lastFrame && Date.now() - lastFrame > 5000) $("frame-status").textContent = label("delayedHold");
+    if (document.hidden) return;
+    if (source && Date.now() - lastMessage > 5000) retry();
+    if (connected && pending && !loading) loadFrame(pending);
+    if (connected) updateFrameStatus();
     if (snapshot.banner && Date.now() / 1000 - (snapshot.banner_at || 0) > 10) $("threat").hidden = true;
   }, 1000);
   connect();

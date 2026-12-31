@@ -8,16 +8,18 @@ import logging
 import time
 
 import httpx
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QTextDocument
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QLabel, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QTextBrowser,
+    QApplication, QDialog, QDialogButtonBox, QLabel, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QTextBrowser,
     QVBoxLayout,
 )
 
 from ..i18n import tr
 from .. import diagnostics, updater
 from ..update_finish import EXIT_OTHER_INSTANCES
+from . import theme
+from .combat_overlay import CombatCard
 
 log = logging.getLogger("wt.update")
 
@@ -67,6 +69,50 @@ def show_diagnostics(window):
     dialog.exec()
 
 
+class _UpdateNotice(QPushButton):
+    """Clickable card inside the terminal, below the window controls."""
+
+    def __init__(self, parent, tag):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet("QPushButton { border: none; padding: 0; border-radius: 7px; background: #162128; }")
+        self.card = CombatCard(self, scrolling=False, value_width=128)
+        self.card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.card.setStyleSheet(self.card.styleSheet() + f"QFrame#combatCard:hover {{ border-color: {theme.OK}; }}")
+        title, action = tr("发现新版"), tr("点击查看更新日志")
+        self.setAccessibleName(f"{title} {tag} · {action}")
+        self.card.set_contents(title=title, primary=action, cue=tag, color=theme.OK)
+        self.card.adjustSize()
+        self.setFixedSize(self.card.size())
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self._tick)
+
+    def present(self):
+        self.parentWidget().installEventFilter(self)
+        self._position()
+        self.card.start(time.monotonic(), 6.0)
+        self.show()
+        self.raise_()
+        self.timer.start(50)
+
+    def _position(self):
+        self.move(max(0, self.parentWidget().width() - self.width() - 12), 12)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Resize:
+            self._position()
+        return super().eventFilter(obj, event)
+
+    def _tick(self):
+        if not self.card.update_progress(time.monotonic()):
+            self.dismiss()
+
+    def dismiss(self):
+        self.timer.stop()
+        self.parentWidget().removeEventFilter(self)
+        self.hide()
+
+
 class UpdateButton(QPushButton):
     def __init__(self, window, resources, version):
         self.notes_only = updater.version_key(version) == (9, 9, 9)
@@ -76,6 +122,7 @@ class UpdateButton(QPushButton):
         self.version = version
         self.phase = ""
         self.release = None
+        self.notice = None
         self.work = None
         self.events = SimpleQueue()
         self.cancel = Event()
@@ -173,6 +220,7 @@ class UpdateButton(QPushButton):
             self._check(True)
 
     def _start(self, phase, action, manual):
+        self.setStyleSheet("")
         self.phase = phase
         self.manual = manual
         self.cancel.clear()
@@ -194,6 +242,8 @@ class UpdateButton(QPushButton):
         self._start("check", lambda client: updater.check_latest(client, self.version), manual)
 
     def _offer_download(self):
+        if self.notice is not None:
+            self.notice.dismiss()
         release = self.release
         size = release.size / 1024**2
         if release.light:
@@ -285,11 +335,15 @@ class UpdateButton(QPushButton):
             elif kind == "result" and phase == "check":
                 self.release = value
                 self._idle()
-                if manual:
-                    if value:
-                        self._offer_download()
-                    else:
-                        self._message(tr('{0} 已是最新版。', self.version), history=True)
+                if value and not manual:
+                    host = self.window.centralWidget() if isinstance(self.window, QMainWindow) else None
+                    self.notice = _UpdateNotice(host or self.window, value.tag)
+                    self.notice.clicked.connect(self._offer_download)
+                    self.notice.present()
+                elif value:
+                    self._offer_download()
+                elif manual:
+                    self._message(tr('{0} 已是最新版。', self.version), history=True)
             elif kind == "result":
                 self.work = value
                 self._idle()
@@ -305,6 +359,11 @@ class UpdateButton(QPushButton):
         self.phase = ""
         self.timer.stop()
         self.setEnabled(True)
+        self.setStyleSheet(f"""
+            QPushButton:enabled {{ color: #99f3df; background: #173a39; border-color: {theme.OK}; font-weight: bold; }}
+            QPushButton:hover, QPushButton:focus {{ background: #20504c; border-color: #99f3df; }}
+            QPushButton:pressed {{ background: #122f30; }}
+        """ if self.release else "")
         if self.notes_only:
             self.setText(tr("最新更新日志"))
         else:

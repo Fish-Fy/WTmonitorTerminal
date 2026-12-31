@@ -25,9 +25,11 @@ sys.path.insert(0, str(ROOT))
 import yaml
 from src.config import Config, load_config
 from src import updater
+from tools import public_resources
 from src.agent.heatmaps import BUNDLED_HEATMAP_PACK, HeatmapArchive
 
 
+SELF_SIGN_SCRIPT = "自签名.ps1"
 UPDATE_INSTRUCTIONS = """WTMonitorTerminal 战术终端 · 程序更新包
 
 请在已安装的战术终端中点击「检查更新」，下载并校验后选择「安装新版」。完整程序更新包和轻量更新包均供这个功能使用。
@@ -39,23 +41,27 @@ UPDATE_INSTRUCTIONS = """WTMonitorTerminal 战术终端 · 程序更新包
 """
 
 
-def strip_local_audio_sections(source: str) -> str:
+def strip_local_sections(source: str, section: str) -> str:
+    if f"# BEGIN LOCAL {section}" not in source and f"# END LOCAL {section}" not in source:
+        return source
     kept = []
     inside = False
+    complete = 0
     for line in source.splitlines(keepends=True):
         marker = line.strip()
-        if marker == "# BEGIN LOCAL AUDIO":
+        if marker == f"# BEGIN LOCAL {section}":
             if inside:
-                raise ValueError("Nested local audio section")
+                raise ValueError("Nested local section")
             inside = True
-        elif marker == "# END LOCAL AUDIO":
+        elif marker == f"# END LOCAL {section}":
             if not inside:
-                raise ValueError("Unmatched local audio end marker")
+                raise ValueError("Unmatched local section end marker")
             inside = False
+            complete += 1
         elif not inside:
             kept.append(line)
-    if inside:
-        raise ValueError("Unclosed local audio section")
+    if inside or not complete:
+        raise ValueError("Unclosed or missing local section")
     return "".join(kept)
 
 
@@ -71,13 +77,8 @@ def public_config():
     return config
 
 
-def local_config():
-    path = ROOT / "config.yaml"
-    return load_config(path if path.is_file() else ROOT / "config.example.yaml")
-
-
 def sensitive_tokens():
-    nick = local_config().identity.my_nick
+    nick = load_config(ROOT / ("config.yaml" if (ROOT / "config.yaml").is_file() else "config.example.yaml")).identity.my_nick
     values = [nick, str(Path.home()), str(ROOT), Path.home().name]
     if os.environ.get("USERNAME"):
         values.append(os.environ["USERNAME"])
@@ -103,83 +104,13 @@ def audit_code(code, tokens, location, findings, filenames):
             audit_code(value, tokens, location, findings, filenames)
 
 
-def bundle_maps(payload):
-    from PIL import Image
-    from src.agent.mapimg import DUP_SKIP, safe_scene_name
-    from src.agent.bundled_maps import TASK_CROPS_UPDATE, public_layout_key
-    from src.ui.map_library import THUMB_PX
-
-    root = ROOT / local_config().data_dir / "maps"
-    allowed = set()
-    task_crops = {}
-    for scene in sorted(root.iterdir()):
-        if (scene.name.startswith(".") or scene.name in DUP_SKIP or not scene.is_dir()
-                or scene.is_symlink() or scene.is_junction()
-                or scene.name != safe_scene_name(scene.name)):
-            continue
-        base = scene / "base.png"
-        if not base.is_file() or base.is_symlink() or base.stat().st_size == 0:
-            continue
-        relative = Path("data/maps") / scene.name
-        target = payload / relative
-        target.mkdir(parents=True)
-        # 只接受普通地图图像，拒绝可能携带私有文本或 EXIF 的附件。
-        image_info = {"dpi", "jfif", "jfif_version", "jfif_unit", "jfif_density"}
-        with Image.open(base) as image:
-            if image.format not in {"PNG", "JPEG"} or image.info.keys() - image_info:
-                raise ValueError(f"地图底图包含非白名单图像元数据：{scene.name}")
-            image.load()
-            shutil.copyfile(base, target / "base.png")
-            thumb = scene / "thumb.png"
-            copied = False
-            if thumb.is_file() and not thumb.is_symlink() and thumb.stat().st_mtime_ns >= base.stat().st_mtime_ns:
-                with Image.open(thumb) as preview:
-                    if preview.format == "PNG" and not preview.info.keys() - image_info:
-                        preview.verify()
-                        shutil.copyfile(thumb, target / "thumb.png")
-                        copied = True
-            if not copied:
-                preview = image.convert("RGB")
-                preview.thumbnail((THUMB_PX, THUMB_PX), Image.Resampling.LANCZOS)
-                preview.info.clear()
-                preview.save(target / "thumb.png")
-        allowed.update({relative / "base.png", relative / "thumb.png"})
-
-        meta_file = scene / "meta.json"
-        if meta_file.is_file() and not meta_file.is_symlink():
-            meta = json.loads(meta_file.read_text(encoding="utf-8-sig"))
-            keys = ("kinds", "kind", "manual", "kind_rule", "public_level", "public_image", "public_source")
-            public = {key: meta[key] for key in keys if key in meta}
-            if meta.get("public_layouts"):
-                public["public_layouts"] = [
-                    {**{key: layout[key] for key in ("id", "name", "source", "difficulty") if key in layout},
-                     **({"crop_bounds": [round(float(value), 6) for value in layout["crop_bounds"]]}
-                        if "crop_bounds" in layout else {}),
-                     "objects": [{key: obj[key] for key in ("x", "y", "type", "color", "icon", "zone_label")
-                                  if key in obj} for obj in layout["objects"]]}
-                    for layout in meta["public_layouts"]]
-                bounds = {public_layout_key(layout): layout["crop_bounds"]
-                          for layout in public["public_layouts"] if "crop_bounds" in layout}
-                if bounds:
-                    task_crops[scene.name] = {"base_sha256": file_sha256(target / "base.png"), "layouts": bounds}
-            (target / "meta.json").write_text(json.dumps(public, ensure_ascii=False), encoding="utf-8")
-            allowed.add(relative / "meta.json")
-    if not allowed:
-        raise RuntimeError("没有找到可打包的地图底图")
-    if task_crops:
-        index = payload / "_internal" / TASK_CROPS_UPDATE
-        index.parent.mkdir(parents=True, exist_ok=True)
-        index.write_text(json.dumps(task_crops, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    return allowed
-
-
 def audit(payload, work, tokens, map_files=()):
     from PyInstaller.archive.readers import CArchiveReader
     from PyInstaller.loader.pyimod01_archive import ZlibArchiveReader
     findings = []
     filenames = set()
-    blocked_names = {"data", ".venv", ".git", ".mnemon", "tests", "AGENT.md", "selfsigned.cer"}
-    blocked_extensions = {".pfx", ".p12", ".key", ".cer", ".log", ".lnk", ".pdb"}
+    blocked_names = {"hud_capture", "roster", "schemes", "data", ".venv", ".git", ".mnemon", "tests", "AGENT.md", "selfsigned.cer"}
+    blocked_extensions = {".pfx", ".p12", ".key", ".cer", ".log", ".lnk", ".pdb", ".sqlite", ".sqlite3", ".jsonl", ".wtreplay"}
     file_count = 0
     for file in payload.rglob("*"):
         if not file.is_file():
@@ -206,6 +137,8 @@ def audit(payload, work, tokens, map_files=()):
             pyz_path.write_bytes(archive.extract(name))
             pyz = ZlibArchiveReader(str(pyz_path))
             for module in pyz.toc:
+                if module in ("src.agent.hud_capture", "src.ui.sortie_briefing"):
+                    findings.append(module + ":private-module")
                 value = pyz.extract(module)
                 audit_code(value, tokens, module, findings, filenames)
                 modules += 1
@@ -264,10 +197,14 @@ def archive_payload(payload, temporary_zip, *, program_only=False):
                 raise RuntimeError("公开版 ZIP 校验失败")
 
 
-def build_light_archive(payload, base_package, base_tag, target_tag, temporary_zip, app_resources):
+def verify_light_base(base_package):
     if base_package.with_suffix(".sha256").read_text(encoding="ascii").split() != [
             file_sha256(base_package), base_package.name]:
         raise ValueError(f"运行库基准包的 SHA-256 校验失败：{base_package.name}")
+
+
+def build_light_archive(payload, base_package, base_tag, target_tag, temporary_zip, app_resources):
+    verify_light_base(base_package)
     work = temporary_zip.parent
     baseline = work / "light-baseline"
     updater.extract_update(base_package, baseline, base_tag, Event())
@@ -297,11 +234,112 @@ def build_light_archive(payload, base_package, base_tag, target_tag, temporary_z
     return {"baseline": base_tag, "reused_files": len(reuse), "bundled_files": len(files) - len(reuse)}
 
 
+def prepare_public_source(stage, maps, release_version, heatmaps=None):
+    nick = load_config(ROOT / ("config.yaml" if (ROOT / "config.yaml").is_file() else "config.example.yaml")).identity.my_nick
+    tokens = sensitive_tokens()
+    findings = []
+    # 白名单：只复制程序源码和手机网页，绝不复制项目目录、个人 assets 目录或 data。
+    source_files = [ROOT / "main.py", *sorted((ROOT / "src").rglob("*.py")),
+                    *(ROOT / "src/web/static" / name for name in ("app.js", "index.html", "style.css"))]
+    for source in source_files:
+        if not source.is_file() or "__pycache__" in source.parts:
+            continue
+        relative = source.relative_to(ROOT)
+        if relative.as_posix() in ("src/ui/sortie_briefing.py", "src/agent/hud_capture.py"):
+            continue
+        destination = stage / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        text = source.read_text(encoding="utf-8")
+        if relative == Path("src/ui/main_window.py"):
+            text = strip_local_sections(text, "AUDIO")
+        if relative == Path("src/agent/poller.py"):
+            text = strip_local_sections(text, "HUD")
+        if any(word in text for word in ("hud_capture", "sortie_briefing", "_tigris_chime", "BEGIN LOCAL")):
+            raise ValueError(f"公开版仍有本地功能引用：{relative}")
+        if relative.suffix == ".py":
+            compile(text, str(relative), "exec")
+        if nick:
+            text = re.sub(re.escape(nick), "示例玩家", text, flags=re.IGNORECASE)
+        check_text(text, tokens, str(relative), findings)
+        destination.write_text(text, encoding="utf-8")
+    if findings:
+        raise ValueError(f"源码含本机信息：{findings}")
+    shutil.copyfile(ROOT / "tools/public_launcher.py", stage / "launcher.py")
+    shutil.copyfile(ROOT / "tools/public_smoke.py", stage / "share_smoke.py")
+    config = "# 公开分享版默认配置；填写自己的游戏昵称后启用阵营识别。\n" + yaml.safe_dump(
+        public_config(), allow_unicode=True, sort_keys=False)
+    (stage / "config.yaml").write_text(config, encoding="utf-8")
+    package_data = [("config.yaml", "."), ("src/web/static", "src/web/static")]
+    for asset in ("assets/app.ico", "assets/fonts/rajdhani/Rajdhani-Bold.ttf",
+                  "assets/fonts/rajdhani/OFL.txt"):
+        destination = stage / asset
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / asset, destination)
+        package_data.append((asset, Path(asset).parent.as_posix()))
+    replay_counts = public_resources.stage_resources(ROOT, stage, maps, heatmaps)
+    package_data.extend([("assets/spawn-detection.json", "assets"), ("assets/replays.zip", "assets"),
+                         ("map-updates", "map-updates")])
+    destination = stage / BUNDLED_HEATMAP_PACK
+    with zipfile.ZipFile(destination) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        levels = manifest["images"]
+        if not levels or set(archive.namelist()) != {"manifest.json", *(entry["file"] for entry in levels.values())}:
+            raise ValueError("Unexpected contents in heatmap archive")
+    heatmaps = HeatmapArchive(stage, stage)
+    for level in levels:
+        if (asset := heatmaps.find(level)) is None or asset.bounds is None:
+            raise ValueError(f"Invalid bundled heatmap or missing map bounds: {level}")
+        asset.read()
+    heatmap_count = len(levels)
+    package_data.append((BUNDLED_HEATMAP_PACK.as_posix(), BUNDLED_HEATMAP_PACK.parent.as_posix()))
+    attribution = "licenses/WT-Heatmaps.txt"
+    (stage / attribution).parent.mkdir(exist_ok=True)
+    shutil.copyfile(ROOT / "assets/WT-Heatmaps.txt", stage / attribution)
+    package_data.append((attribution, "licenses"))
+    if release_version:
+        (stage / updater.VERSION_FILE).write_text("v" + release_version + "\n", encoding="ascii")
+        package_data.append(("update-version.txt", "."))   # 安装由新版本程序自己完成，不再带 PowerShell 脚本
+        release_note = ROOT / "release/github" / f"RELEASE-v{release_version}.md"
+        if not release_note.exists():
+            release_note = ROOT / "docs" / f"RELEASE-v{release_version}.md"
+        if not release_note.is_file() or not release_note.read_text(encoding="utf-8").strip():
+            raise ValueError(f"缺少发布说明：{release_note.name}")
+        shutil.copyfile(release_note, stage / updater.NOTES_FILE)
+        package_data.append(("update-notes.md", "."))
+    return package_data, heatmap_count, replay_counts
+
+
+def check_source(stage, work, package_data):
+    validation = work / "validation"
+    # 只带构建清单中的资源，避免源码目录恰好有文件而掩盖漏打包。
+    for source in stage.rglob("*.py"):
+        target = validation / source.relative_to(stage)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    for source, folder in package_data:
+        src = stage / source
+        dest = validation / folder
+        if src.is_dir():
+            shutil.copytree(src, dest)
+        else:
+            dest.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dest / src.name)
+    public_resources.verify_resources(stage, validation, package_data)
+    report = work / "smoke-report.json"
+    subprocess.run([sys.executable, "-B", str(validation / "launcher.py"), "--self-test",
+                    "--self-test-report", str(report)], cwd=validation, timeout=90, check=True)
+    result = json.loads(report.read_text(encoding="utf-8"))
+    if not result.get("ok"):
+        raise RuntimeError(result)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--check-only", action="store_true", help="只核验隔离源码和公开资源，不打包、不签名")
     parser.add_argument("--tag", default=datetime.now().strftime("%Y%m%d"))
     parser.add_argument("--version", help="发布版本号，例如 v1.0.0；省略时使用日期版本")
-    parser.add_argument("--include-maps", action="store_true", help="附带现存底图、缩略图及公开任务资料")
+    parser.add_argument("--include-maps", action="store_true", help="附带已核验的公开地图（正式版本默认启用）")
     parser.add_argument("--source-smoke", action="store_true", help="在隔离的公开版源码副本中自检，避免启动临时 EXE")
     parser.add_argument("--light-base", help="从指定已发布版本的程序更新包生成轻量包，例如 v1.1.5")
     parser.add_argument("--heatmaps", type=Path, help="经审查的 WT-Heatmaps WebP 数据包")
@@ -317,7 +355,8 @@ def main():
     tag = args.tag
     release = ROOT / "release"
     output_dir = args.output_dir.resolve() if args.output_dir else release
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not args.check_only:
+        output_dir.mkdir(parents=True, exist_ok=True)
     basename = f"WTMonitorTerminal-{'v' + release_version if release_version else tag}-Windows-x64"
     output = output_dir / f"{basename}.zip"
     update_output = output_dir / updater.asset_name("v" + release_version) if release_version else None
@@ -329,78 +368,31 @@ def main():
             parser.error("--light-base 必须是早于 --version 的正式版本")
         light_output = output_dir / updater.asset_name(target_tag, light=True)
     for file in (output, update_output, light_output):
-        if file and (file.exists() or file.with_suffix(".sha256").exists()):
+        if not args.check_only and file and (file.exists() or file.with_suffix(".sha256").exists()):
             raise FileExistsError(f"不覆盖已有发布包或校验文件: {file.name}")
-    work = ROOT / ".tmp" / ("share-build-" + tag + "-" + datetime.now().strftime("%H%M%S-%f"))
+    prefix = "share-check-" if args.check_only else "share-build-"
+    work = ROOT / ".tmp" / (prefix + tag + "-" + datetime.now().strftime("%H%M%S-%f"))
     stage = work / "source"
     stage.mkdir(parents=True)
-    nick = local_config().identity.my_nick
     tokens = sensitive_tokens()
-    # 白名单：只复制程序源码和手机网页，绝不复制项目目录、个人 assets 目录或 data。
-    source_files = [ROOT / "main.py", *sorted((ROOT / "src").rglob("*.py")),
-                    *sorted((ROOT / "src/web/static").glob("*"))]
-    for source in source_files:
-        if not source.is_file() or "__pycache__" in source.parts:
-            continue
-        relative = source.relative_to(ROOT)
-        if relative == Path("src/ui/sortie_briefing.py"):
-            continue
-        destination = stage / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        text = source.read_text(encoding="utf-8")
-        if relative == Path("src/ui/main_window.py"):
-            text = strip_local_audio_sections(text)
-        if nick:
-            text = re.sub(re.escape(nick), "示例玩家", text, flags=re.IGNORECASE)
-        destination.write_text(text, encoding="utf-8")
-    shutil.copyfile(ROOT / "tools/public_launcher.py", stage / "launcher.py")
-    shutil.copyfile(ROOT / "tools/public_smoke.py", stage / "share_smoke.py")
-    config = "# 公开分享版默认配置；填写自己的游戏昵称后启用阵营识别。\n" + yaml.safe_dump(
-        public_config(), allow_unicode=True, sort_keys=False)
-    (stage / "config.yaml").write_text(config, encoding="utf-8")
-    package_data = [("config.yaml", "."), ("src/web/static", "src/web/static")]
-    for asset in ("assets/app.ico", "assets/spawn-detection.json",
-                  "assets/replays.zip",
-                  "assets/fonts/rajdhani/Rajdhani-Bold.ttf",
-                  "assets/fonts/rajdhani/OFL.txt"):
-        destination = stage / asset
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(ROOT / asset, destination)
-        package_data.append((asset, Path(asset).parent.as_posix()))
-    heatmap_count = 0
-    if args.heatmaps:
-        destination = stage / BUNDLED_HEATMAP_PACK
-        destination.parent.mkdir()
-        shutil.copyfile(args.heatmaps, destination)
-        with zipfile.ZipFile(destination) as archive:
-            manifest = json.loads(archive.read("manifest.json"))
-            levels = manifest["images"]
-            if not levels or set(archive.namelist()) != {"manifest.json", *(entry["file"] for entry in levels.values())}:
-                raise ValueError("Unexpected contents in heatmap archive")
-        heatmaps = HeatmapArchive(stage, stage)
-        for level in levels:
-            if (asset := heatmaps.find(level)) is None or asset.bounds is None:
-                raise ValueError(f"Invalid bundled heatmap or missing map bounds: {level}")
-            asset.read()
-        heatmap_count = len(levels)
-        package_data.append((BUNDLED_HEATMAP_PACK.as_posix(), BUNDLED_HEATMAP_PACK.parent.as_posix()))
-        attribution = "licenses/WT-Heatmaps.txt"
-        (stage / attribution).parent.mkdir(exist_ok=True)
-        shutil.copyfile(ROOT / "assets/WT-Heatmaps.txt", stage / attribution)
-        package_data.append((attribution, "licenses"))
-    if release_version:
-        (stage / updater.VERSION_FILE).write_text("v" + release_version + "\n", encoding="ascii")
-        package_data.append(("update-version.txt", "."))   # 安装由新版本程序自己完成，不再带 PowerShell 脚本
-        release_note = ROOT / "release/github" / f"RELEASE-v{release_version}.md"
-        if release_note.is_file():
-            shutil.copyfile(release_note, stage / updater.NOTES_FILE)
-            package_data.append(("update-notes.md", "."))
+    maps = work / "public-maps"
+    package_data, heatmap_count, replay_counts = prepare_public_source(stage, maps, release_version, args.heatmaps)
+    if args.check_only:
+        if args.light_base:
+            verify_light_base(release / updater.asset_name(args.light_base))
+        result = {"check_only": True, "maps": len(list(maps.iterdir())), "heatmaps": heatmap_count,
+                  "replays": replay_counts, "version": target_tag, "light_base": args.light_base,
+                  "smoke": check_source(stage, work, package_data)}
+        (work / "check-only.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(work)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
     year, month, day = int(tag[:4]), int(tag[4:6]), int(tag[6:])
     version = release_version or f"{year}.{month}.{day}"
     numeric_version = tuple(int(part) for part in version.split(".")) + (0,)
     version_info = f"""VSVersionInfo(ffi=FixedFileInfo(filevers={numeric_version},prodvers={numeric_version},mask=0x3f,flags=0,OS=0x40004,fileType=1,subtype=0,date=(0,0)),kids=[StringFileInfo([StringTable('080404B0',[StringStruct('CompanyName','WTMonitorTerminal'),StringStruct('FileDescription','War Thunder 战术终端'),StringStruct('FileVersion','{version}'),StringStruct('ProductVersion','{version}'),StringStruct('ProductName','WTMonitorTerminal'),StringStruct('OriginalFilename','WTMonitorTerminal.exe')])]),VarFileInfo([VarStruct('Translation',[2052,1200])])])"""
     (stage / "version_info.txt").write_text(version_info, encoding="utf-8")
-    spec = """a=Analysis(['launcher.py'],pathex=[],binaries=[],datas=package_data,hiddenimports=[],hookspath=[],runtime_hooks=[],excludes=['numpy','tkinter','unittest','pydoc_data','test','PySide6.QtWebEngineCore','PySide6.QtWebEngineWidgets','PySide6.QtMultimediaWidgets','PySide6.QtQuick','PySide6.QtQml','PySide6.Qt3DCore'],optimize=2,noarchive=False)
+    spec = """a=Analysis(['launcher.py'],pathex=[],binaries=[],datas=package_data,hiddenimports=['segno'],hookspath=[],runtime_hooks=[],excludes=['numpy','tkinter','unittest','pydoc_data','test','PySide6.QtWebEngineCore','PySide6.QtWebEngineWidgets','PySide6.QtMultimediaWidgets','PySide6.QtQuick','PySide6.QtQml','PySide6.Qt3DCore'],optimize=2,noarchive=False)
 pyz=PYZ(a.pure)
 exe=EXE(pyz,a.scripts,[],exclude_binaries=True,name='WTMonitorTerminal',console=False,debug=False,strip=False,upx=False,icon='assets/app.ico',version='version_info.txt')
 coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTerminal')
@@ -421,7 +413,13 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
     payload = work / "dist/WTMonitorTerminal"
     # 配置另放一份到 exe 同级，接收者可直接编辑；包内默认配置同样经过清理。
     shutil.copyfile(stage / "config.yaml", payload / "config.yaml")
-    map_files = bundle_maps(payload) if args.include_maps else set()
+    # 自签名脚本位于完整便携包根目录。
+    shutil.copyfile(ROOT / "assets" / SELF_SIGN_SCRIPT, payload / SELF_SIGN_SCRIPT)
+    public_resources.verify_resources(stage, payload / "_internal", package_data)
+    map_files = set()
+    if args.include_maps or release_version:
+        shutil.copytree(maps, payload / "data/maps")
+        map_files = {Path("data/maps") / f.relative_to(maps) for f in maps.glob("*/*") if f.is_file()}
     map_count = sum(path.name == "base.png" for path in map_files)
     includes_sun_city_update = release_version in {"1.1.1", "1.1.2", "1.1.3", "1.1.4", "1.1.5", "1.1.6"}
     if includes_sun_city_update:
@@ -454,6 +452,8 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
 4. 游戏本地战术接口地址为 127.0.0.1:8111；程序会自动读取可用的数据。
 
 地图与标点
+在地图库选中陆战地图后可使用回放分析。自动读取内置匿名历史数据，用户自己的 data/replays.zip 优先。
+按 Ctrl+Shift+I 批量导入标点方案，按 Ctrl+Shift+E 导出。分房统计依据已识别载具估算。
 右侧可切换地图库、面板设置、地图显示和载具状态显示。
 先新建标点方案；地图右键添加标点，Shift+左键快速加点，选中节点后 Shift+点击另一节点连线。
 在“标点方案”中可绑定多个任务，也可复制分享码。导入时选地图、粘贴分享码、预览标点、路线和区域，再保存为新方案。
@@ -464,23 +464,28 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
 载具状态显示中可切换姿态仪样式；本局载具识别中可开启“高亮击毁过我的玩家”，标记持续到本局结束。
 
 手机显示
-电脑中点击“手机显示”并开启；手机和电脑处于同一局域网后，在手机浏览器打开面板给出的地址。
+电脑中点击“手机显示”并开启；电脑与手机连接同一局域网（网线或 Wi-Fi）后，用手机扫描面板中的二维码，或从下拉框选择地址在手机浏览器打开，无需开启热点。
 支持地图、标点、轨迹和本局载具列表只读显示，双指缩放、拖动和自动重连。
 手机和平板名单按“昵称、载具、击杀、状态”紧凑显示，点击玩家可展开本局载具明细。
 右上角“全屏”可请求隐藏浏览器栏并切为横屏；不支持的浏览器会提示，iPhone/iPad可添加到主屏幕后打开。
-地图名显示在顶部；“⋯”菜单提供缩放、复位和地图铺满。地图默认等比例填满，边缘内容可拖动查看。
-手机连接电脑移动热点时，使用面板中 192.168.137.1 的地址；打不开可点击“修复热点连接（管理员）”，允许 Windows 管理员确认后刷新手机页面。
-修复只允许 192.168.137.0/24 热点网段访问当前手机显示端口，规则会保留；换端口后需再次修复。
+镜像和全图在 1 倍时等比完整显示。可切换跟随玩家，在“⋯”菜单选择高清或流畅。
+普通网络打不开时，请检查电脑的专用网络防火墙和路由器设备隔离；Windows 下选中普通局域网地址且手机显示运行时，可点击“允许局域网访问（管理员）”，手动确认 Windows 管理员提示。该操作仅允许专用网络本地子网访问当前程序 TCP 端口，规则会保留，不自动修改防火墙；换端口后需重新确认。
+仅手机连接电脑移动热点时，选择面板中 192.168.137.1 的地址，并可点击“修复热点连接（管理员）”，允许 Windows 管理员确认后刷新手机页面。
+热点修复只允许 192.168.137.0/24 热点网段访问当前手机显示端口，规则会保留；热点修复与局域网放行使用独立规则，互不修改，换端口后需再次确认。
 默认未开启网络共享；无需向公网转发端口。
 
-{update_note}诊断
+{update_note}可选自签名
+可以在 PowerShell 中手动运行「{SELF_SIGN_SCRIPT}」，用当前 Windows 用户的证书为同目录的 WTMonitorTerminal.exe 写入自签名。
+Windows 会分别检查证书信任和 SmartScreen 信誉，自签名后仍可能显示启动提示。
+
+诊断
 若终端能打开，点击「诊断」并选择「复制诊断报告」。若双击 EXE 打不开或闪退，把程序目录下的 logs 文件夹打包发送。
 诊断报告和日志中用户目录显示为 ~，局域网地址会被隐去，不主动记录昵称和聊天内容；由用户自行查看后复制发送。
 
 数据与隐私
 {maps_note}
 此包使用空白昵称和默认配置。个人方案、位置缓存、对局记录、日志和个人证书均排除在分享包之外。
-以后转发程序前请检查自己的 data 和改过的配置。
+联网评分默认关闭。启用后会向 ThunderSkill 查询已识别昵称。转发前请检查自己的 data 和改过的配置。
 保留 _internal 和 licenses 文件夹。接收者可自行修改配置与个人数据，互不影响。
 """
     (payload / "使用说明.txt").write_text(instructions, encoding="utf-8-sig")
@@ -489,7 +494,7 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
     shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", licenses / "Python-LICENSE.txt")
     components = []
     for name in ("PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6", "httpx", "httpcore",
-                 "PyYAML", "certifi", "anyio", "idna", "h11", "typing_extensions", "Pillow", "numpy",
+                 "PyYAML", "certifi", "anyio", "idna", "h11", "typing_extensions", "Pillow", "numpy", "segno",
                  "winrt-runtime", "winrt-Windows.System", "winrt-Windows.Foundation",
                  "winrt-Windows.Foundation.Collections", "winrt-Windows.Storage.Streams"):
         dist = distribution(name)
@@ -505,20 +510,17 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
     print("检查文件白名单、内嵌 Python 代码和个人信息…", flush=True)
     privacy = audit(payload, work, tokens, map_files)
     # 自检在副本中执行，不让测试创建的 data 或配置污染可分享文件夹。
-    validation = work / "validation"
     if args.source_smoke:
-        shutil.copytree(stage, validation)
-        command = [sys.executable, str(validation / "launcher.py")]
+        smoke = check_source(stage, work, package_data)
     else:
+        validation = work / "validation"
         shutil.copytree(payload, validation)
-        command = [str(validation / "WTMonitorTerminal.exe")]
-    smoke_report = work / "smoke-report.json"
-    result = subprocess.run([*command, "--self-test", "--self-test-report", str(smoke_report)],
-                            cwd=validation, timeout=60)
-    if result.returncode != 0 or not smoke_report.is_file():
-        raise RuntimeError(f"打包自检失败，退出码 {result.returncode}")
-    smoke = json.loads(smoke_report.read_text(encoding="utf-8"))
-    assert smoke.get("ok"), smoke
+        smoke_report = work / "smoke-report.json"
+        subprocess.run([str(validation / "WTMonitorTerminal.exe"), "--self-test",
+                        "--self-test-report", str(smoke_report)], cwd=validation, timeout=90, check=True)
+        smoke = json.loads(smoke_report.read_text(encoding="utf-8"))
+        if not smoke.get("ok"):
+            raise RuntimeError(smoke)
     smoke["execution"] = "staged_source" if args.source_smoke else "packaged_exe"
     # 确认待发副本没有在验证过程中创建任何个人数据。
     privacy = audit(payload, work, tokens, map_files)
@@ -545,7 +547,7 @@ coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='WTMonitorTermina
     if light_output and light_zip.stat().st_size >= update_zip.stat().st_size:
         raise RuntimeError("轻量更新包体积未小于完整程序更新包")
     report = {**save_archive(full_zip, output), "version": version,
-              "privacy": privacy, "smoke_test": smoke, "bundled_maps": map_count, "bundled_heatmaps": heatmap_count}
+              "privacy": privacy, "smoke_test": smoke, "replays": replay_counts, "bundled_maps": map_count, "bundled_heatmaps": heatmap_count}
     if update_output:
         report["program_update"] = save_archive(update_zip, update_output)
     if light_output:

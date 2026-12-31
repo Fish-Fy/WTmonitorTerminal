@@ -45,6 +45,13 @@ ROOT = app_root()
 sys.path.insert(0, str(ROOT))
 
 
+def update_ui_version(version: str | None) -> str | None:
+    """日常源码快捷方式沿用只读更新日志，正式包只认随包版本。"""
+    if not getattr(sys, "frozen", False) and "--daily" in sys.argv[1:]:
+        return "v9.9.9"
+    return version
+
+
 def _tell_update_in_progress() -> None:
     """还没读配置、不知道界面语言：中英双语提示一句。没有 Qt 时只留日志。"""
     try:
@@ -102,7 +109,7 @@ def main() -> int:
     install_sun_city(ROOT / cfg.data_dir, resources)
     install_cologne(ROOT / cfg.data_dir, resources)
     install_task_crops(ROOT / cfg.data_dir, resources)
-    win = MainWindow(cfg, root=ROOT, update_resources=resources, update_version=version,
+    win = MainWindow(cfg, root=ROOT, update_resources=resources, update_version=update_ui_version(version),
                      diagnostic_version=version or "source")
     app.aboutToQuit.connect(win.phone_mirror.stop)
     app.aboutToQuit.connect(diagnostics.mark_clean_exit)

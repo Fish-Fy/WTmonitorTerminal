@@ -11,18 +11,21 @@ from __future__ import annotations
 
 import time
 from typing import Optional
+from urllib.parse import quote
 
-from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QBrush, QColor, QPalette, QRegion
+from PySide6.QtCore import Qt, Signal, QTimer, QUrl
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QPalette, QRegion
 from PySide6.QtWidgets import (
+    QApplication, QMenu,
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTreeWidget, QTreeWidgetItem,
     QLineEdit, QHeaderView, QCheckBox, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
 )
 
 from ..i18n import tr
 from ..agent.mapobj import TEAM_COLORS
-from ..agent.player_rating import rating_tooltip
+from ..agent.player_rating import lookup_nick, rating_tooltip
 from ..agent.roster import STATUS_LABELS, STATUS_ORDER, TEAM_LABELS
+from ..agent.tier_history import team_weights
 from . import theme
 from .scrolling_text import FRAME_MS, draw_scrolling_text
 
@@ -32,6 +35,7 @@ _SELF_NAME_COLOR = "#b8860b"
 _DIM = {"killed": "#b0a08a", "left": "#7d6f96", "unknown": "#b0b0b5"}
 _STATUS_ROLE = Qt.ItemDataRole.UserRole + 1
 _SCROLL_ROLE = Qt.ItemDataRole.UserRole + 2
+_NICK_ROLE = Qt.ItemDataRole.UserRole + 3
 _KILLER_COLOR = "#ffbe55"
 _KILLER_BACKGROUND = "#473321"
 
@@ -161,19 +165,19 @@ class RosterPanel(QWidget):
         self.highlight_killers_chk.setToolTip(tr("名字以亮橙色加粗显示，持续到本局结束"))
         self.highlight_killers_chk.toggled.connect(self._on_highlight_killers_toggled)
         row2.addWidget(self.highlight_killers_chk)
-        row2.addStretch(1)
-        v.addLayout(row2)
-
-        row3 = QHBoxLayout()
         self.rating_chk = QCheckBox(tr("联网评分"))
         self.rating_chk.setToolTip(tr("开启后把本局识别到的玩家昵称发送到 ThunderSkill 查询公开战绩，"
-                                      "在昵称后显示 S/A/B/C 评级。默认关闭；结果只保留在本局内存，不写入磁盘。"))
+                                      "显示历史评级 S/A/B/C。— 查无资料，未评表示有档案但无可用评级，! 查询失败。"
+                                      "默认关闭，结果只保留在本局内存。右键昵称可手动查战绩。"))
         self.rating_chk.toggled.connect(self._on_online_rating_toggled)
-        row3.addWidget(self.rating_chk)
+        row2.addWidget(self.rating_chk)
+        row2.addStretch(1)
+        v.addLayout(row2)
         self.rating_status = QLabel()
         self.rating_status.setStyleSheet(f"color:{theme.DIM};")
-        row3.addWidget(self.rating_status, 1)
-        v.addLayout(row3)
+        self.rating_status.setWordWrap(True)
+        self.rating_status.hide()
+        v.addWidget(self.rating_status)
 
         self.nation_chk = QCheckBox(tr("阵营识别"))
         self.nation_chk.setToolTip(tr("根据载具系别辅助判断未知玩家的阵营（默认关闭）"))
@@ -212,6 +216,7 @@ class RosterPanel(QWidget):
             column = QVBoxLayout()
             column.setSpacing(3)
             label = QLabel(tr(TEAM_LABELS[side]))
+            label.setWordWrap(True)
             label.setStyleSheet(f"color: {TEAM_COLORS[side]}; font-weight: bold; padding-left: 4px;")
             column.addWidget(label)
             team_tree = QTreeWidget()
@@ -234,6 +239,9 @@ class RosterPanel(QWidget):
             self.team_labels[side] = label
         self._teams.hide()
         v.addWidget(self._teams, 1)
+        for tree in (self.tree, *self.team_trees.values()):
+            tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            tree.customContextMenuRequested.connect(lambda pos, t=tree: self._player_menu(t, pos))
 
         footer = QHBoxLayout()
         self.count_lbl = QLabel(tr("0 人"))
@@ -362,10 +370,12 @@ class RosterPanel(QWidget):
         self.rating_chk.blockSignals(False)
         if not self._online_rating:
             self.rating_status.clear()
+            self.rating_status.hide()
         self._refresh()
 
     def set_rating_status(self, text: str) -> None:
         self.rating_status.setText(text if self._online_rating else "")
+        self.rating_status.setVisible(bool(self._online_rating and text))
 
     def _on_online_rating_toggled(self, value: bool) -> None:
         self._online_rating = bool(value)
@@ -395,6 +405,25 @@ class RosterPanel(QWidget):
     def _on_clear(self) -> None:
         self.clear_requested.emit()
         self._refresh()
+
+    def _player_menu(self, tree, pos) -> None:
+        item = tree.itemAt(pos)
+        nick = item.data(0, _NICK_ROLE) if item is not None else None
+        if not nick:
+            return
+        # 名单会定时刷新，菜单弹出前取出昵称，不再访问原来的行。
+        menu = QMenu()
+        copy = menu.addAction(tr("复制游戏昵称"))
+        official = menu.addAction(tr("在战雷官网查看玩家资料"))
+        shark = menu.addAction(tr("复制昵称并打开 StatShark"))
+        action = menu.exec(tree.viewport().mapToGlobal(pos))
+        if action in (copy, shark):
+            QApplication.clipboard().setText(nick)
+        if action == official:
+            QDesktopServices.openUrl(QUrl("https://warthunder.com/en/community/userinfo/?nick="
+                                          + quote(nick, safe="")))
+        elif action == shark:
+            QDesktopServices.openUrl(QUrl("https://statshark.net/"))
 
     def _on_item_clicked(self, item, _col: int = 0) -> None:
         """点玩家名字 -> 向下展开它的载具明细(再点收起)。"""
@@ -448,7 +477,7 @@ class RosterPanel(QWidget):
             status_text += f" {int(t // 60):02d}:{int(t % 60):02d}"
         color = theme.ROSTER_STATUS_COLORS.get(status, theme.DIM)
         rating = self._rating_for(display)
-        # 联网评分显示在昵称后面，例如「Name [A]」；查询中或失败时不显示。
+        # 查询中不显示标记，返回后区分评级、无资料、未评级和查询失败。
         name_text = f"{display} [{rating.badge}]" if rating is not None and rating.badge else display
         if separate:
             item = QTreeWidgetItem([name_text, veh, str(count), status_text])
@@ -461,6 +490,7 @@ class RosterPanel(QWidget):
             status_column = 1
             self._scroll_text(item, 1, display, veh, kills + "·")
         self._scroll_text(item, 0, display, name_text)
+        item.setData(0, _NICK_ROLE, lookup_nick(display))
         item.setData(status_column, _STATUS_ROLE, (color, status_label, status_text))
         if separate:
             item.setForeground(status_column, _color(color))
@@ -469,6 +499,7 @@ class RosterPanel(QWidget):
             tip += '\n' + tr('阵营由载具系别推断，尚未确认')
         if self._online_rating:
             tip += '\n' + rating_tooltip(rating)
+        tip += '\n' + tr("右键昵称可手动查战绩")
         # 点选玩家姓名后展开行内载具明细。
         detail = r.kills_detail(display) if hasattr(r, "kills_detail") else []
         for vehicle, n in detail:
@@ -534,9 +565,15 @@ class RosterPanel(QWidget):
             if side == "friend":
                 candidates.extend(my_names)
             rows = [d for d in candidates if d in displayed and self._keep(r, d, needle)]
-            team_title = f"{tr(title)} ({len(rows)})"
+            size = str(len(rows)) if len(rows) == len(candidates) else f"{len(rows)}/{len(candidates)}"
+            team_title = f"{tr(title)} ({size})"
+            weights = team_weights(r, candidates) if hasattr(r, "used_vehicles") else ""
+            hint = tr("每人按本局已识别最高权重统计一次，包含已离场玩家。? 表示权重不确定。")
+            if weights:
+                hint = weights + "\n" + hint
             if self._split_teams:
-                self.team_labels[side].setText(team_title)
+                self.team_labels[side].setText((team_title + "   " + weights).rstrip())
+                self.team_labels[side].setToolTip(hint)
             if not rows:
                 continue
             total += len(rows)
@@ -544,6 +581,11 @@ class RosterPanel(QWidget):
             if not self._split_teams:
                 root = self._bold_root(team_title)
                 root.setForeground(0, _color(TEAM_COLORS[side]))
+                root.setText(1, weights)
+                root.setToolTip(0, hint)
+                root.setToolTip(1, hint)
+                if weights:
+                    self._scroll_text(root, 1, side, weights)
                 self.tree.addTopLevelItem(root)
             # 组内按状态排列。
             # alive/killed 都算"状态已知且还在场"(killed 显示为"重生中", 面板里不消失) ⇒ 同一组;

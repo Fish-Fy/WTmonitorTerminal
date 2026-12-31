@@ -991,7 +991,7 @@ def run_startup_checks(*, root: Path, resources: Path, config_path: Path, cfg, d
 _REPORT_ERROR_LINES = 20
 _LIVE_MAP_OUTCOMES = frozenset(("未请求", "空响应", "解析为空", "异常", "跨图复核丢弃", "已送出"))
 _LIVE_MAP_REASONS = frozenset(("未连接", "地图无效", "底图未就绪", "底图接口异常"))
-_LIVE_MAP_MODES = {"follow": "跟随载具", "ground": "固定陆战地图", "air": "固定空战地图"}
+_LIVE_MAP_MODES = {"follow": "跟随载具", "ground": "固定陆战地图", "air": "固定空战地图", "adaptive": "空地自适应"}
 _MISSING = object()
 
 
@@ -1257,7 +1257,10 @@ class RuntimeMonitor:
         self.poller = poller
         self._status: dict[str, str] = {}
         self._memory_alarm_mb = float(_MEMORY_WARN_MB)
-        self._next_summary = time.monotonic() + _SUMMARY_SECONDS
+        self._sample_start = time.monotonic()
+        self._cpu_start = time.process_time()
+        self._sampled_max_mb = None
+        self._next_summary = self._sample_start + _SUMMARY_SECONDS
         self._write_failures_seen = 0
         self.checks = 0
 
@@ -1327,6 +1330,7 @@ class RuntimeMonitor:
         memory, kind = process_memory_mb()
         if memory is None:
             return memory, kind
+        self._sampled_max_mb = max(self._sampled_max_mb or 0, memory)
         if memory >= self._memory_alarm_mb:
             runtime_log.warning("[运行] 警告 | 内存 | %s %.0f MB（运行 %.0f 分钟），可能有泄漏", kind, memory,
                                 (time.monotonic() - _started_at) / 60)
@@ -1353,10 +1357,18 @@ class RuntimeMonitor:
 
     def _summary(self, memory: tuple[float | None, str]) -> None:
         value, kind = memory
+        now, cpu = time.monotonic(), time.process_time()
+        # 与任务管理器的整机口径相同，进程 CPU 时间包含所有线程。
+        elapsed = now - self._sample_start
+        usage = 100 * (cpu - self._cpu_start) / elapsed / (os.cpu_count() or 1) if elapsed > 0 else 0
+        detail = f"{kind} {value:.0f} MB" if value is not None else "内存未知"
+        if self._sampled_max_mb is not None:
+            detail += f"（本时段采样最高 {self._sampled_max_mb:.0f} MB）"
+        self._sample_start, self._cpu_start = now, cpu
+        self._sampled_max_mb = None
         problems = [f"{item}={status}" for item, status in self._status.items() if status != OK]
-        runtime_log.info("[运行] 状态 | 已运行 %.1f 小时 | %s | 线程 %d | %s",
-                         (time.monotonic() - _started_at) / 3600,
-                         f"{kind} {value:.0f} MB" if value is not None else "内存未知",
+        runtime_log.info("[运行] 状态 | 已运行 %.1f 小时 | %s | 进程平均 CPU %.2f%% | 线程 %d | %s",
+                         (now - _started_at) / 3600, detail, usage,
                          threading.active_count(), "问题：" + "，".join(problems) if problems else "无异常")
 
 

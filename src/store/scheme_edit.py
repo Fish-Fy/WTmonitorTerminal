@@ -6,6 +6,7 @@ from uuid import uuid4
 from ..i18n import tr
 from .areas import Area, MAX_AREAS
 from .models import Scheme
+from .sniper_sectors import linked_sectors, relocate
 
 
 def selection(scheme, markers, areas):
@@ -20,8 +21,11 @@ def transfer(target, group, position=None, *, move=False):
         raise ValueError(tr("请选择同一地图上的方案"))
     if not move and len(target.areas) + len(group.areas) > MAX_AREAS:
         raise ValueError(tr("每套方案最多保存 {0} 个区域", MAX_AREAS))
+    fans = {a.id: mid for mid, a in linked_sectors(group).items()}
     points = [(m.cx, m.cy) for m in group.markers]
     for a in group.areas:
+        if a.id in fans:
+            continue
         points.extend([a.geometry[:2]] if a.shape == "circle" else a.geometry)
     if not points:
         return set(), set()
@@ -35,7 +39,12 @@ def transfer(target, group, position=None, *, move=False):
     if position and any(not (0 <= m.cx <= 1 and 0 <= m.cy <= 1) for m in markers):
         raise ValueError(tr("部分标点将超出地图，请选择更靠内的位置"))
     areas = []
+    translated = {m.id: m for m in markers}
     for a in group.areas:
+        if a.id in fans:
+            fan = relocate(a, translated[ids[fans[a.id]]]) if position else a
+            areas.append(fan if move else replace(fan, id=uuid4().hex[:12]))
+            continue
         if a.shape == "circle":
             x, y, radius = a.geometry
             geometry = (x + dx, y + dy, radius)

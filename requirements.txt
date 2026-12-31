@@ -3,5 +3,6 @@ httpx>=0.27
 PyYAML>=6.0
 Pillow>=10.0
 numpy>=1.26
+segno>=1.6,<2
 winrt-Windows.System>=4!10.0; sys_platform == "win32"
 winrt-Windows.Foundation>=4!10.0; sys_platform == "win32"

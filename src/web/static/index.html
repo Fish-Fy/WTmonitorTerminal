@@ -16,8 +16,14 @@
  <div id="app">
   <header class="topbar">
     <div class="header-title"><h1 id="scene">{{map}}</h1><span id="mode" hidden>{{planning}}</span></div>
+    <div id="views" role="group" aria-label="{{viewMode}}">
+      <button id="mirror" aria-pressed="true">{{mirror}}</button>
+      <button id="whole" aria-pressed="false">{{whole}}</button>
+      <button id="follow" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"/><path d="M12 1v5m0 12v5M1 12h5m12 0h5"/><circle cx="12" cy="12" r="2" fill="currentColor"/></svg><span>{{follow}}</span></button>
+    </div>
     <div class="top-actions">
       <span id="connection" class="badge" role="status">{{connecting}}</span>
+      <button id="retry" hidden>{{retry}}</button>
       <details id="map-tools" class="map-tools">
         <summary aria-label="{{mapTools}}" title="{{mapTools}}">⋯</summary>
         <div class="map-controls" role="group" aria-label="{{mapControls}}">
@@ -25,6 +31,11 @@
           <button id="zoom-in" aria-label="{{zoomIn}}">＋</button>
           <button id="reset">{{reset}}</button>
           <button id="focus">{{focus}}</button>
+          <div id="quality" role="group" aria-label="{{quality}}">
+            <span>{{quality}}</span>
+            <button id="hd" aria-pressed="true">{{hd}}</button>
+            <button id="lite" aria-pressed="false">{{lite}}</button>
+          </div>
         </div>
       </details>
       <button id="fullscreen" aria-pressed="false">{{fullscreen}}</button>
@@ -36,6 +47,8 @@
         <img id="map" alt="{{mapAlt}}" draggable="false" hidden>
         <div id="empty" class="empty"><span class="crosshair">＋</span><strong>{{waitingMap}}</strong><p>{{waitingHint}}</p></div>
         <span class="live-mark"><i></i> <span id="frame-status">{{waitingFrame}}</span></span>
+        <output id="zoom-level" aria-live="off" hidden></output>
+        <button id="resume-follow" hidden>{{resume}}</button>
       </div>
       <p id="threat" class="threat" role="alert" hidden></p>
     </section>

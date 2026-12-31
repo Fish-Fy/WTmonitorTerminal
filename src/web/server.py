@@ -13,6 +13,7 @@
   GET /api/stream      SSE 事件流(objects 2Hz 节流 / roster / threat / combat / reset)
   GET /map.png         当前底图(无底图 404)
   GET /frame.jpg       电脑地图视口的当前 JPEG 画面（含标点、轨迹和视口叠加项）
+  GET /overview.jpg?v= 完整场景 JPEG，按图像编号与对应玩家位置配对
   GET /api/sound       告警音频字节(未配置 404)
 """
 from __future__ import annotations
@@ -27,7 +28,7 @@ import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from ..agent.mapobj import TEAM_COLORS
 from ..ui.theme import css_variables
@@ -103,7 +104,8 @@ def _make_handler(bus: LiveBus, sound_file: Callable[[], str], stopped: threadin
         # ------------------------------------------------------------- 路由
         def do_GET(self) -> None:  # noqa: N802 (stdlib 命名)
             try:
-                path = urlsplit(self.path).path
+                request = urlsplit(self.path)
+                path = request.path
                 if path == "/" or path == "/index.html":
                     self._index()
                 elif path in static_files and path != "/static/index.html":
@@ -111,7 +113,14 @@ def _make_handler(bus: LiveBus, sound_file: Callable[[], str], stopped: threadin
                 elif path == "/api/snapshot":
                     self._json(bus.snapshot())
                 elif path == "/api/stream":
-                    self._stream()
+                    query = parse_qs(request.query)
+                    self._stream(overview=query.get("view") == ["map"],
+                                 lite=query.get("quality") == ["lite"],
+                                 compact=query.get("compact") == ["1"])
+                elif path == "/overview.jpg":
+                    revision = parse_qs(request.query).get("v", [""])[0]
+                    frame = bus.overview(int(revision)) if revision.isdecimal() and len(revision) <= 16 else None
+                    self._reply(200 if frame else 404, frame or b"frame expired", "image/jpeg")
                 elif path == "/frame.jpg":
                     frame = bus.frame()
                     self._reply(200 if frame else 404, frame or b"no frame yet", "image/jpeg")
@@ -170,9 +179,9 @@ def _make_handler(bus: LiveBus, sound_file: Callable[[], str], stopped: threadin
             self._reply(200, p.read_bytes(), ctype)
 
         # ------------------------------------------------------------- SSE
-        def _stream(self) -> None:
+        def _stream(self, *, overview=False, compact=False, lite=False) -> None:
             try:
-                q = bus.subscribe()
+                q = bus.subscribe(overview=overview, lite=lite)
             except OverflowError:
                 self._reply(429, b"too many viewers")
                 return
@@ -184,7 +193,10 @@ def _make_handler(bus: LiveBus, sound_file: Callable[[], str], stopped: threadin
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
                 # 新客户端先收一份快照, 之后全是增量
-                self._sse({"kind": "snapshot", **bus.snapshot()})
+                initial = bus.snapshot()
+                self._sse({"kind": "snapshot", **initial})
+                last_roster = initial["roster"]
+                last_battle = initial["battle_rev"]
                 last_heartbeat = time.monotonic()
                 while not stopped.is_set():
                     try:
@@ -195,6 +207,15 @@ def _make_handler(bus: LiveBus, sound_file: Callable[[], str], stopped: threadin
                             self.wfile.flush()
                             last_heartbeat = time.monotonic()
                         continue
+                    # 按本连接实际发出的名单比较。慢连接丢帧也不会丢失名单变更。
+                    if compact and msg["kind"] == "frame":
+                        if last_battle == msg["battle_rev"] and last_roster == msg["roster"]:
+                            msg = msg.copy()
+                            del msg["roster"]
+                        else:
+                            last_roster, last_battle = msg["roster"], msg["battle_rev"]
+                    elif msg["kind"] == "reset":
+                        last_roster = None
                     self._sse(msg)
             finally:
                 bus.unsubscribe(q)

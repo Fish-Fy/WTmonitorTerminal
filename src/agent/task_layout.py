@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from math import hypot, isfinite
 
 from .live_maps import task_crop_bounds
+from .air_missions import mission_mode
 from .mapobj import parse_map_objects
 from .spawn_detection import MODES, layout_areas, layout_spawn_groups
 
@@ -14,6 +15,8 @@ _OTHER_PLAY = ("战区防御", "护航行动", "对空防御", "战区推进", "
 
 def layout_modes(layout) -> set[str]:
     """Classify the briefings while keeping distinct difficulty layouts selectable."""
+    if mode := mission_mode(layout.get("source")):
+        return {mode}
     title, *tags = (layout.get("name") or "").split(" · ")
     play = title.partition("】")[0]
     if any(name in play for name in _OTHER_PLAY):
@@ -41,6 +44,7 @@ class TaskLayout:
     spawn_by_mode: dict[str, tuple] = field(default_factory=dict, compare=False)
     spawn_bounds: tuple | None = field(default=None, compare=False)
     slot_groups: set[tuple] = field(default_factory=set, compare=False, repr=False)
+    source: str = field(default="", compare=False, repr=False)
 
 
 def _points(objects):
@@ -186,10 +190,13 @@ def prepare(layouts, public_image=None):
                      and _contains(zones, task.zones, .002)
                      and _contains(spawns, task.spawns, .002)), None)
         if task is None:
-            task = TaskLayout(key, layout.get("name") or key, zones, spawns, {key}, spawn_bounds=spawn_bounds)
+            task = TaskLayout(key, layout.get("name") or key, zones, spawns, {key},
+                              spawn_bounds=spawn_bounds, source=str(layout.get("source") or ""))
             variants.append(task)
         else:
             task.ids.add(key)
+            if not task.source:
+                task.source = str(layout.get("source") or "")
             if task.spawn_bounds != spawn_bounds:
                 task.spawn_bounds = None
             if layout.get("difficulty") == "realistic":

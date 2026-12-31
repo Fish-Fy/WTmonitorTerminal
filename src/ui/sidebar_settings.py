@@ -1,5 +1,5 @@
 """右侧栏内的设置页，开关始终从实际状态同步。"""
-from PySide6.QtCore import QSignalBlocker
+from PySide6.QtCore import QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QGroupBox, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QSpinBox, QVBoxLayout, QWidget,
@@ -17,6 +17,9 @@ def map_mode_combo(window, device):
     combo = QComboBox()
     for mode, label in MAP_MODES.items():
         combo.addItem(tr(label), mode)
+        if mode == "adaptive":
+            combo.setItemData(combo.count() - 1, tr("陆战历史驾驶飞机时，按地速放大叠加陆图。需本局已载入空、陆两张地图。"),
+                              Qt.ToolTipRole)
     combo.setCurrentIndex(combo.findData(getattr(window.ui_prefs, f"{device}_map_mode")))
     combo.currentIndexChanged.connect(lambda _: window.set_live_map_mode(device, combo.currentData()))
     return combo
@@ -120,11 +123,14 @@ class SidebarSettings(QScrollArea):
         else:
             group = self._group(
                 layout, tr("火控 · 轰炸目标"),
-                tr("在地图上单击鼠标中键设置/清除火控点（靠近红色轰炸点会自动吸附）：显示距离、左右偏角与投放倒计时，对正后变绿。"))
-            self._check(group, "ccrp_turn_hint", tr("显示偏离目标角度"),
-                        lambda: win.ui_prefs.ccrp_turn_hint, win.set_ccrp_turn_hint)
-            self.checks["ccrp_turn_hint"].setToolTip(
-                tr("只影响火控指定点(CCRP)的标签；轰炸目标始终显示偏角。"))
+                tr("中键单击设置或清除火控点，靠近红色轰炸点自动吸附。显示距离、偏角和投放倒计时，对正后变绿。游戏或中键火控标在友方机场附近时，先飞向青色圆环，再沿虚线进场。"))
+            self._check(group, "zone_candidates", tr("显示战区候选位置"),
+                        lambda: mv.settings.zone_candidates,
+                        lambda on: win.set_map_display_option("zone_candidates", on))
+            self.checks["zone_candidates"].setToolTip(
+                tr("空心菱形表示可能补刷的位置。仅在匹配本局战区布局后显示，不参与火控吸附。"))
+            from .fire_settings import add_fire_settings
+            add_fire_settings(self, layout)
             group = self._group(layout, tr("战局信息"))
             self._check(group, "show_ticket_eta", tr("显示预计结束时间"),
                         lambda: win.ui_prefs.show_ticket_eta, win.set_ticket_eta_visible)
@@ -143,6 +149,14 @@ class SidebarSettings(QScrollArea):
 
             self._check(group, "follow_player", tr("跟随玩家"), lambda: mv.settings.follow_player,
                         mv.set_follow_player)
+            self.checks["follow_player"].setToolTip(
+                tr("手动调整视角只暂停本局跟随。下一局或重启后自动恢复。"))
+            self.resume_follow = QPushButton(tr("立即恢复跟随"))
+            self.resume_follow.clicked.connect(lambda: mv.set_follow_player(True))
+            group.addWidget(self.resume_follow)
+            self.resume_adaptive = QPushButton(tr("恢复空地自适应"))
+            self.resume_adaptive.clicked.connect(mv.adaptive.resume)
+            group.addWidget(self.resume_adaptive)
             self.follow_zoom_spin = QDoubleSpinBox()
             self.follow_zoom_spin.setDecimals(1)
             self.follow_zoom_spin.setRange(*FOLLOW_ZOOM_RANGE)
@@ -218,6 +232,12 @@ class SidebarSettings(QScrollArea):
         layout.addLayout(row)
 
     def refresh(self):
+        if self.section == "map":
+            view = self.win.map_view
+            self.resume_adaptive.setVisible(view.adaptive.paused)
+            self.resume_follow.setVisible(view.follow_paused and not view.adaptive.active)
+            for control in (self.checks["fixed_crop"], self.checks["follow_player"], self.follow_zoom_spin):
+                control.setEnabled(not view.adaptive.active)
         if hasattr(self, "heatmap_panel"):
             self.heatmap_panel.refresh()
         if hasattr(self, "translation_status"):

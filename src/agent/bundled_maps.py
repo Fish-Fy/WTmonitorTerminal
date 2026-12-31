@@ -26,6 +26,31 @@ log = logging.getLogger(__name__)
 
 
 @mapimg.synchronized
+def install_cologne(data_root: Path, resources: Path) -> None:
+    """旧版升级只补整张缺图。同名目录即使不完整，也留给用户。"""
+    for scene in COLOGNE_SCENES:
+        source = resources / COLOGNE_UPDATE / scene
+        try:
+            if not source.is_dir():
+                continue
+            target = mapimg.scene_path(data_root, scene)
+            if os.path.lexists(target) or not all((source / name).is_file() for name in COLOGNE_FILES):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # 先在同一卷完整复制，再一次性提交，避免留下半张地图。
+            with tempfile.TemporaryDirectory(prefix=".cologne-", dir=target.parent) as temp:
+                staged = Path(temp) / scene
+                staged.mkdir()
+                for name in COLOGNE_FILES:
+                    shutil.copyfile(source / name, staged / name)
+                if not os.path.lexists(target):
+                    staged.rename(target)
+                    log.info("已补装地图「%s」", scene)
+        except OSError:
+            log.exception("Could not install the Cologne map %s", scene)
+
+
+@mapimg.synchronized
 def install_task_crops(data_root: Path, resources: Path) -> None:
     supplied = resources / TASK_CROPS_UPDATE
     if not supplied.is_file():
@@ -90,36 +115,3 @@ def install_sun_city(data_root: Path, resources: Path) -> None:
         log.info("已安装日耀之城地图更新")
     except (OSError, ValueError, KeyError):
         log.exception("Could not install the Sun City map update")
-
-
-@mapimg.synchronized
-def install_cologne(data_root: Path, resources: Path) -> None:
-    supplied = resources / COLOGNE_UPDATE
-    if not supplied.is_dir():
-        return
-    maps_root = data_root / "maps"
-    for scene in COLOGNE_SCENES:
-        source = supplied / scene
-        try:
-            if not source.is_dir() or not all((source / name).is_file() for name in COLOGNE_FILES):
-                continue
-            target = mapimg.scene_path(data_root, scene)
-            if os.path.lexists(target):
-                continue
-            maps_root.mkdir(parents=True, exist_ok=True)
-            temporary = Path(tempfile.mkdtemp(prefix=".cologne-", dir=maps_root))
-            try:
-                try:
-                    for name in COLOGNE_FILES:
-                        shutil.copyfile(source / name, temporary / name)
-                except FileNotFoundError:
-                    continue
-                if os.path.lexists(target):
-                    continue
-                os.rename(temporary, target)
-            finally:
-                if os.path.lexists(temporary):
-                    shutil.rmtree(temporary, ignore_errors=True)
-            log.info("已安装地图「%s」", scene)
-        except Exception:                       # noqa: BLE001 - 安装失败不影响启动
-            log.exception("Could not install the Cologne map %s", scene)

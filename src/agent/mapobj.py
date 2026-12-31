@@ -23,6 +23,17 @@ TEAM_COLORS = {"friend": "#174dff", "enemy": "#fa0c00"}
 SQUAD_COLORS = frozenset(("#39d921", "#67d756"))
 
 
+def spawn_type(obj) -> str:
+    """优先采用明确的出生点类型，只有通用类型或缺失时再看 icon。"""
+    kind = getattr(obj, "type", "") or ""
+    if kind.startswith("respawn_base_"):
+        return kind
+    icon = getattr(obj, "icon", "") or ""
+    if icon.startswith("respawn_base"):
+        return icon
+    return kind if kind.startswith("respawn_base") else ""
+
+
 @dataclass
 class MapObj:
     type: str = ""

@@ -28,6 +28,14 @@
 
 ## 主要功能
 
+[查看 v1.2.4 新年更新说明](docs/RELEASE-v1.2.4.md)
+
+- 「地图显示 → 战局地图」可选空地自适应。陆战历史驾驶飞机时，接近陆战区逐渐放大，飞离后恢复全图。本局需载入空陆两张地图。
+- 火控自动导航和全局快捷键默认关闭，只切换终端标记。开启后用 Alt+1 至 Alt+4 选择战区、敌场、友场和清除标记。Shift + 中键精确选点。
+- 手机支持镜像、全图、独立跟车及高清和流畅画质切换。空战地图库支持按模式和 BR 查看任务预览。
+- 点击昵称下方的「分房统计」查看按已识别载具估算的个人历史。联网评分默认关闭，开启后向 ThunderSkill 查询本局已识别的昵称。
+- 在第三方热力图上框选可查看交战来源。狙击点可设置射向扇形，Ctrl+Shift+I 批量导入方案，Ctrl+Shift+E 筛选导出。
+
 ### 实时地图与历史热力图
 
 | 想看什么 | 在终端里怎么做 |
@@ -37,7 +45,7 @@
 | 陆战出生点亮区 | 同阵营重叠区域会合并显示。拖动地图时，斜纹跟随地图移动。部分边界为估算值。 |
 | 历史活动分布 | 在「地图显示」或「地图库」里开启热力图。底图和热力图可分别调整透明度，还能调节对比度及红、蓝两色的强度。 |
 
-在地图库选中地图，切换到「回放分析」，即可查看 55 张地图、246 个任务中的 2,006 场匿名对局。红圆标出击杀位置，蓝方块标出阵亡位置。框选区域可查看交战双方，支持按出生侧、时间、BR 和载具筛选。出生侧根据路线推断，时间轴到最后一次交战为止。
+在地图库选中地图，切换到「回放分析」，即可查看 56 张地图、277 个任务中的 4,006 场匿名对局。红圆标出击杀位置，蓝方块标出阵亡位置。框选区域可查看交战双方，支持按出生侧、时间、BR 和载具筛选。出生侧根据路线推断，时间轴到最后一次交战为止。
 
 完整便携包内置 **231 张地图**和 **55 张陆战历史热力图**。在「地图库」用中文或英文搜地图，可预览已收录的任务范围、给地图改名、修改分类或合并重复底图。历史热力图来自 [WT-Heatmaps](https://github.com/maxsupermanhd/wt-heatmaps)，只有收录的地图可以叠加。
 
@@ -108,9 +116,11 @@ py -3.12 -m venv .venv
 
 从源码运行或打包公开版时，请从完整便携包复制 `_internal/assets/replays.zip` 到 `assets/replays.zip`，并将 `data/maps` 复制到空白数据目录用于查看底图。
 
-从源码运行时，如需启用历史热力图，从 [v1.2.3 完整便携包](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.3/WTMonitorTerminal-v1.2.3-Windows-x64.zip) 取出 `_internal/heatmaps/heatmaps.zip`，放到源码目录下的 `data/heatmaps.zip`，保留 ZIP 原样。热力图由 WT-Heatmaps 提供，署名和 CC BY-NC-SA 4.0 许可见 [WT-Heatmaps.txt](assets/WT-Heatmaps.txt)。
+从源码运行时，如需启用历史热力图，从 [v1.2.4 完整便携包](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.4/WTMonitorTerminal-v1.2.4-Windows-x64.zip) 取出 `_internal/heatmaps/heatmaps.zip`，放到源码目录下的 `data/heatmaps.zip`，保留 ZIP 原样。热力图由 WT-Heatmaps 提供，署名和 CC BY-NC-SA 4.0 许可见 [WT-Heatmaps.txt](assets/WT-Heatmaps.txt)。
 
-如需构建 Windows 可执行文件，先在虚拟环境安装 PyInstaller，再运行 `打包.bat`。
+Linux 源码用户可按需安装 X11 的 `python-xlib` 或 Wayland 的 `dbus-next`。后台快捷键需要桌面支持，未获得支持时仅窗口内生效。
+
+如需构建 Windows 可执行文件，先在虚拟环境安装 PyInstaller，再运行 `打包.bat`。维护者的 `tools/build_share.py` 还需要 `release/WTMonitorTerminal-v1.2.3-Windows-x64.zip` 作为公开地图基准，以及上面提到的 v1.2.4 回放统计。
 
 ## 源码许可
 
@@ -145,6 +155,12 @@ Already using the portable app? Select **Check for updates**. The updater can re
 
 ### Main features
 
+[Read the v1.2.4 release notes](docs/RELEASE-v1.2.4.md)
+
+- Adaptive maps in Ground RB, independent phone views, mission previews by BR and local BR history.
+- Optional hotkeys and navigation switch terminal markers only. Optional ratings send identified nicknames to ThunderSkill. All three options are off by default.
+- Select engagements on historical heatmaps, draw firing sectors and import or export plans in batches.
+
 #### Live map and historical heatmaps
 
 | View | What you can do |
@@ -154,7 +170,7 @@ Already using the portable app? Select **Check for updates**. The updater can re
 | Ground spawn detection zones | Overlapping zones on the same side appear as one area. Hatching moves with the map as you pan. Some boundaries are estimates. |
 | Historical activity | Enable the heatmap in **Map display** or **Map library**. Adjust base map and heatmap opacity separately, then tune contrast and the intensity of each color. |
 
-Select a map and open Replay Analysis to explore 2,006 anonymized battles across 55 maps and 246 missions. Drag over an area to see both ends of engagements. Filter by spawn side, time, BR or vehicle. Spawn sides are inferred and the timeline ends at the last recorded engagement.
+Select a map and open Replay Analysis to explore 4,006 anonymized battles across 56 maps and 277 missions. Drag over an area to see both ends of engagements. Filter by spawn side, time, BR or vehicle. Spawn sides are inferred and the timeline ends at the last recorded engagement.
 
 The portable package includes **231 maps** and **55 historical ground battle heatmaps** from [WT-Heatmaps](https://github.com/maxsupermanhd/wt-heatmaps). Search the library in English or Chinese, preview known mission boundaries, rename and categorize maps, or merge duplicate entries.
 
@@ -225,7 +241,9 @@ See [config.example.yaml](config.example.yaml) for defaults. Copy it to `config.
 
 For replay analysis and public builds, copy `_internal/assets/replays.zip` from the full portable package to `assets/replays.zip`. Copy `data/maps` to a fresh data directory for map backgrounds.
 
-To enable historical heatmaps when running from source, copy `_internal/heatmaps/heatmaps.zip` from the [v1.2.3 full portable package](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.3/WTMonitorTerminal-v1.2.3-Windows-x64.zip) to `data/heatmaps.zip` in the source directory. Keep the inner ZIP intact. See [WT-Heatmaps.txt](assets/WT-Heatmaps.txt) for attribution and the CC BY-NC-SA 4.0 license.
+To enable historical heatmaps when running from source, copy `_internal/heatmaps/heatmaps.zip` from the [v1.2.4 full portable package](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.4/WTMonitorTerminal-v1.2.4-Windows-x64.zip) to `data/heatmaps.zip` in the source directory. Keep the inner ZIP intact. See [WT-Heatmaps.txt](assets/WT-Heatmaps.txt) for attribution and the CC BY-NC-SA 4.0 license.
+
+On Linux, global hotkeys optionally use python-xlib on X11 or dbus-next and a supported portal on Wayland. Without desktop support, shortcuts work inside the window.
 
 To build the Windows executable, install PyInstaller in the virtual environment and run `打包.bat`.
 

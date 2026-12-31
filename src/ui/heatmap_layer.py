@@ -88,8 +88,17 @@ class HeatmapLayer(QObject):
         self._decoded.connect(self._finish)
 
     @property
+    def visible(self):
+        return self._item.isVisible()
+
+    @property
     def read_failed(self):
         return self._pending is not None and self._loaded == self._pending and self._item.image is None
+
+    def suspend(self):
+        """Keep only the last decoded image for quick replay comparisons."""
+        self._pending = None
+        self._item.hide()
 
     def show_map(self, asset, placement, opacity, contrast, red, blue):
         if asset is None or placement is None:
@@ -104,17 +113,20 @@ class HeatmapLayer(QObject):
         if pending == self._pending:
             return
         self._pending = pending
-        self.failed.emit(False)
         if self._loaded is None or self._loaded[0] != asset:
+            self._loaded = None
             self._item.hide()
             self._item.image = None
         self._start()
+        self.failed.emit(self.read_failed)
 
     def _start(self):
-        if self._pending is None or self._running is not None:
+        if self._pending is None:
             return
         if self._pending == self._loaded:
-            self._item.show()
+            self._item.setVisible(self._item.image is not None)
+            return
+        if self._running is not None:
             return
         self._running = request = self._pending
 

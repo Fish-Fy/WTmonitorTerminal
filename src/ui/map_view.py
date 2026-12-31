@@ -22,7 +22,7 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal, QRect, QRectF, QPointF, QTimer
+from PySide6.QtCore import QLineF, QSignalBlocker, Qt, Signal, QRect, QRectF, QPointF, QTimer
 from PySide6.QtGui import (
     QBrush, QColor, QCursor, QFont, QFontDatabase, QImage, QPen, QPixmap, QAction, QKeySequence, QPainter, QPolygonF, QPainterPath,
     QTransform,
@@ -39,7 +39,7 @@ from ..i18n import tr
 from ..store import scheme_edit
 from ..store.models import Marker, PathLink, Scheme, MARKER_TYPES, MARKER_TYPE_CHOICES, HIDDEN_TYPES
 from ..store.areas import AREA_SHAPES, AREA_TYPES, MAX_AREAS, Area
-from ..agent.mapobj import MapObj, TEAM_COLORS
+from ..agent.mapobj import MapObj, TEAM_COLORS, spawn_type
 from ..agent.live_maps import fixed_map_frame, map_geometry, task_crop_bounds
 from ..agent.threatwatch import RADIUS_MAX, RADIUS_MIN   # 判定与绘制共用同一个半径下限
 from ..agent.fitting import DEFAULT_FOLLOW_ZOOM, FOLLOW_ZOOM_RANGE
@@ -50,17 +50,25 @@ from ..agent.teammate_tracks import (
 from ..agent.hudmsg import HudEvent
 from ..agent.telemetry import Attitude, StateSample
 from .overlay import ITEM_LABELS, MapOverlay
+from .adaptive_map import AdaptiveView
 from .settings import DisplaySettings
-from ..agent.zone_respawn import ZONE_KINDS, ZoneRespawnTracker, countdown_text
+from ..agent.zone_candidates import ZoneCandidates
+from ..agent.zone_respawn import (
+    ZONE_KINDS, ZoneRespawnTracker, countdown_text,
+)
 from .air_target_icons import (
-    make_zone_ghost, place_ghost_label,
+    make_zone_candidate, make_zone_ghost, place_ghost_label, make_runway, RUNWAY_HIT_PX,
     ground_symbol_kind, make_heading_ring, make_spawn_item, make_target_item, target_kind,
 )
 from .fire_control_marker import FireControlMarker, is_fire_control
+from .fire_navigation import FireController
 from .bomb_target_marker import BombTargetMarker
-from ..agent.fire_control_guidance import course_aligned, runway_approach
+from ..agent.fire_control_guidance import approach_waypoint, course_aligned, nearest_runway, runway_approach
 from .area_editor import AreaEditor
+from .sector_editor import SectorEditor
 from .area_items import AreaBoundaryOverlay, AreaItem, spawn_area_items
+from .sniper_targets import layout_fan
+from ..store.sniper_sectors import linked_sectors, relocate
 from .scheme_path_item import SchemePathItem, visible_link_pairs
 from .submenu_aim import AimMenu
 from .radio_overlay import paint_radio_alerts
@@ -96,6 +104,7 @@ SCHEME_LINK_HIT_RADIUS_PX = 12
 # 点选轰炸目标时，落点离地图轰炸点(bombing_point)这么近就吸附过去
 BOMB_POINT_SNAP_PX = 18.0
 GRAVITY_MS2 = 9.81
+RUNWAY_GUIDE_COLOR = "#63e4ef"
 FALL_TIME_CAP_S = 999.0
 
 # 对象 type -> (显示名, 形状: tri/diamond/spawn/segment)
@@ -103,8 +112,10 @@ OBJ_TYPES: dict[str, tuple[str, str]] = {
     "airfield":             ("机场",     "segment"),
     "capture_zone":         ("占领区",   "segment"),
     "respawn_base_tank":    ("坦出生点", "spawn"),
-    "respawn_base_fighter": ("战出生点", "spawn"),
-    "respawn_base_bomber":  ("轰出生点", "spawn"),
+    "respawn_base_fighter": ("战斗机出生点", "spawn"),
+    "respawn_base_bomber":  ("轰炸机出生点", "spawn"),
+    "respawn_base_ship":    ("舰船出生点", "spawn"),
+    "respawn_base_boat":    ("舰船出生点", "spawn"),
     "respawn_base_ucav":    ("无人机出生", "spawn"),
     "ground_model":         ("地面单位", "diamond"),
     "bombing_point":        ("轰炸战区", "target"),
@@ -137,7 +148,19 @@ class MarkerItem(QGraphicsPixmapItem):
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
         self.setZValue(45.0)
+        self.setAcceptHoverEvents(marker.id in view._sniper_sites)
         self.setToolTip(self._tip())
+
+    def hoverEnterEvent(self, event):
+        self._view._hover_site = self.marker.id
+        self._view.refresh_sniper_focus()
+        super().hoverEnterEvent(event)
+
+    def hoverLeaveEvent(self, event):
+        if self._view._hover_site == self.marker.id:
+            self._view._hover_site = None
+            self._view.refresh_sniper_focus()
+        super().hoverLeaveEvent(event)
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.GraphicsItemChange.ItemSelectedHasChanged and value:
@@ -158,7 +181,7 @@ class MarkerItem(QGraphicsPixmapItem):
         if selected:
             option = QStyleOptionGraphicsItem(option)
             option.state &= ~QStyle.StateFlag.State_Selected
-            if self._view._selection_dim:
+            if self._view._selection_dim and self._view._focused_site != self.marker.id:
                 painter.setOpacity(painter.opacity() * .28)
         opacity = painter.opacity()
         if self._fill_opacity > 0.0:
@@ -191,6 +214,8 @@ class MarkerItem(QGraphicsPixmapItem):
         tname, _, _ = MARKER_TYPES.get(self.marker.type, (tr("自定义"), "#888", "dot"))
         lbl = f"{self.marker.label} " if self.marker.label else ""
         note = f"\n{self.marker.note}" if self.marker.note else ""
+        if self.marker.id in self._view._sniper_sites:
+            note += "\n" + tr("扇形表示历史主要射向 · 单击展开，点空白恢复")
         return f"[{tr(tname)}] {lbl}({self.marker.cx:.3f},{self.marker.cy:.3f}){note}"
 
 
@@ -198,7 +223,7 @@ class MarkerItem(QGraphicsPixmapItem):
 class TrackPoint:
     position: Position
     expires_at: float | None
-    segment: tuple[QGraphicsLineItem, ...] = ()
+    segment: bool = False  # 是否连接到前一个采样点
 
 
 class TrackState:
@@ -376,14 +401,16 @@ class FixedMapGrid(QGraphicsRectItem):
         column, row = self.step
         if column <= 0 or row <= 0:
             return
-        clip = self.visible_rect()
-        red_area = self._panned_crop if self._panned_crop is not None else clip
+        # QGraphicsScene.render 导出完整底图时没有视口，网格不受电脑平移、裁切影响。
+        clip = self.visible_rect() if widget is not None else area
+        red_area = self._panned_crop if widget is not None and self._panned_crop is not None else clip
         allowed = self.playable if self.playable is not None else area
         if (self.playable is not None or self._panned_crop is not None) and not red_area.isEmpty():
             self.paint_red_zone(painter, red_area, allowed)
         if clip.isEmpty():
             return
-        zoom = max(float(getattr(self._view, "_zoom", 1.0) or 1.0), 1e-6) if self.follow else 1.0
+        follow = self.follow and widget is not None
+        zoom = max(float(getattr(self._view, "_zoom", 1.0) or 1.0), 1e-6) if follow else 1.0
         painter.save()
         painter.setClipRect(clip, Qt.ClipOperation.IntersectClip)
         pen = QPen(QColor(11, 16, 23, 142), 1)
@@ -396,7 +423,7 @@ class FixedMapGrid(QGraphicsRectItem):
             painter.drawLine(QPointF(clip.left(), y), QPointF(clip.right(), y))
 
         font = QFont(_map_label_font())
-        if self.follow:
+        if follow:
             # Follow zoom spans 1..10; keep labels readable in screen pixels
             # instead of scaling them with the cell's scene size.
             font_px = max(10.0, min(16.0, min(column, row) * zoom * .20))
@@ -414,7 +441,7 @@ class FixedMapGrid(QGraphicsRectItem):
             for index, cell_start, center in self.cells(axis, clip):
                 if index < 0:
                     continue
-                if self.follow:
+                if follow:
                     start, end = (clip.left(), clip.right()) if axis == 0 else (clip.top(), clip.bottom())
                     visible_start = max(cell_start, start)
                     visible_end = min(cell_start + self.step[axis], end)
@@ -455,6 +482,7 @@ class MapView(QGraphicsView):
     overlay_items_changed = Signal()      # 叠加显示开关变了 → 主窗口把开关存进 ui_state.json
     display_settings_changed = Signal()
     fixed_crop_changed = Signal(bool)
+    follow_player_changed = Signal(bool)   # 只保存用户选择，不保存本局暂停
     interaction_changed = Signal()
     bomb_target_changed = Signal(object)   # (x, y) 归一化坐标；None = 已清除
 
@@ -487,6 +515,7 @@ class MapView(QGraphicsView):
         self._radio_timer.setInterval(100)
         self._radio_timer.timeout.connect(self._update_radio_overlay)
         self._radio_timer.start()
+        self.adaptive = AdaptiveView(self)
         self.fixed_crop = False
         self._fixed_crop_applied = False
         self._fixed_frame = None
@@ -509,6 +538,10 @@ class MapView(QGraphicsView):
         self._img_w = 512.0
         self._img_h = 512.0
         self._marker_items: dict[str, MarkerItem] = {}
+        self._sniper_sites = {}
+        self._hover_site = None
+        self._focused_site = None
+        self._scene.selectionChanged.connect(self.refresh_sniper_focus)
         self._selection_dim = True
         self._selection_timer = QTimer(self)
         self._selection_timer.setInterval(450)
@@ -528,8 +561,10 @@ class MapView(QGraphicsView):
 
         # 地图对象图元(每帧重建)
         self._obj_items: list = []
+        self._air_spawns = []
         self._zone_sweeps: list[tuple[QGraphicsPathItem, QPainterPath, QRectF]] = []
         self._zone_tracker = ZoneRespawnTracker()
+        self._zone_candidates = ZoneCandidates()
         self._zone_ghost_labels: list = []          # (文字图元, 残影) —— 每秒刷新倒计时
         self._zone_ghost_timer = QTimer(self)
         self._zone_ghost_timer.setInterval(1000)
@@ -544,8 +579,8 @@ class MapView(QGraphicsView):
         self._fire_control_timer = QTimer(self)
         self._fire_control_timer.setInterval(1000)
         self._fire_control_timer.timeout.connect(self._blink_fire_control)
-        self._ccrp_turn_hint = False          # 勾选框: 在 CCRP 目标旁显示左/右偏几度
         self._bomb_target: tuple[float, float] | None = None
+        self.fire = FireController(self)
         self._bomb_attached = False          # 是否附着在地图上的轰炸点(bombing_point)
         self._terminal_press = None       # 中键按下点(未拖动才算火控点操作)
         self._bomb_items: list[BombTargetMarker] = []
@@ -560,6 +595,17 @@ class MapView(QGraphicsView):
 
         # 玩家轨迹与仅依赖相邻帧的队友轨迹分别保存。
         self._tracks: dict[str, TrackState] = {}
+        self._player_trail_items = []
+        for color, width, layer in (("#181818", 4.0, 27.0), ("#ffffff", 2.0, 28.0)):
+            pen = QPen(QColor(color), width)
+            pen.setCosmetic(True)
+            pen.setCapStyle(Qt.RoundCap)
+            # 长轨迹每个转角都生成圆弧时会显著拖慢重绘，端点保留圆头。
+            pen.setJoinStyle(Qt.BevelJoin)
+            item = self._scene.addPath(QPainterPath(), pen, QBrush(Qt.NoBrush))
+            item.setZValue(layer)
+            item.setAcceptedMouseButtons(Qt.NoButton)
+            self._player_trail_items.append(item)
         self._teammate_icon_losses = TeammateIconLossTracker()
         self._teammate_death_matcher = TeammateDeathMatcher()
         self._teammate_positions: list[Observation] = []
@@ -591,6 +637,7 @@ class MapView(QGraphicsView):
 
         # 设置(由主窗口同步)
         self.settings = DisplaySettings()
+        self.follow_paused = False
 
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._ctx)
@@ -598,6 +645,7 @@ class MapView(QGraphicsView):
         self._zoom = 1.0
         self._last_objs: list[MapObj] = []      # 最近一帧地图对象, 重绘/缩放时复用
         self._public_layout = False
+        self._arcade_preview = None
         self._fit_locked = False                # 用户手动调过视角后, 自动整图 fit 不再抢
         self._aircraft_active = False           # 由已确认的本人载具类型更新
         self.air_map_active = False             # 当前显示的底图类型独立于本人载具
@@ -697,11 +745,14 @@ class MapView(QGraphicsView):
     def drawForeground(self, painter, rect):
         super().drawForeground(painter, rect)
         paint_radio_alerts(self, painter)
+        self.adaptive.paint(painter)
         if (workspace := getattr(self, "replay_workspace", None)) is not None:
             workspace.paint(painter)
 
     def set_base_opacity(self, percent: int) -> None:
         self._base_opacity = percent / 100
+        if self.adaptive.active:
+            self.adaptive.layer.setOpacity(self.adaptive.camera.opacity * self._base_opacity)
         if self._base is not None:
             self._base.setOpacity(self._base_opacity)
 
@@ -773,7 +824,14 @@ class MapView(QGraphicsView):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         self._pin_overlay()
+        if isinstance(getattr(self, '_area_editor', None), SectorEditor):
+            self._area_editor.place_panel()
         if self._laying_out_crop:
+            return
+        if self.adaptive.active:
+            if not self.adaptive.paused:
+                self.adaptive.apply(self.adaptive.camera)
+                self._refresh_fitted_view()
             return
         if self.fixed_crop and self._base is not None:
             if not self._layout_fixed_crop(preserve_location=True):
@@ -781,8 +839,13 @@ class MapView(QGraphicsView):
             return
         if self._area_editor:
             return
-        # 窗口尺寸变了 => 正方形裁剪与缩放要按新尺寸重算(否则 fit 是按旧边长算的, 视口不再方正)
-        if self.settings.follow_player:
+        if self._arcade_preview and self._public_layout:
+            self._fit_square_view(*self._arcade_preview)
+            return
+        # 离线规划没有实时玩家，保留跟随偏好时也应让完整底图适应新窗口。
+        if self.follow_active and getattr(self.win, "_map_locked", False):
+            self.fit_whole_map()
+        elif self.follow_active:
             self.refresh_display()
         elif self._base is not None and not self._fit_locked:
             self.fit_whole_map()
@@ -790,24 +853,39 @@ class MapView(QGraphicsView):
             self.set_guard_radius(self._ratio_to_radius(self._guard_ratio))
 
     # ---- 视角锁定 ----
+    @property
+    def follow_active(self) -> bool:
+        return self.settings.follow_player and not self.follow_paused and not self.adaptive.active
+
     def user_adjusted_view(self) -> None:
-        """用户手动缩放/拖动过 => 自动整图不再抢视角。"""
+        """手动查看地图只暂停本局跟随，保留跨局和重启偏好。"""
+        self._arcade_preview = None
         self._fit_locked = True
-        self.settings.follow_player = False
+        if self.adaptive.active:
+            self.adaptive.pause()
+        else:
+            self.follow_paused = self.settings.follow_player
         if self._fixed_grid.isVisible() and not self.fixed_crop:
             self._fixed_grid.hide()
             self.viewport().update()
         self.display_settings_changed.emit()
 
-    def reset_fit_lock(self) -> None:
-        """清除上一张地图的视角锁定，保留已选的跟随玩家模式。"""
-        self._fit_locked = self.settings.follow_player
+    def reset_fit_lock(self, *, new_battle: bool = False) -> None:
+        """同局切换底图保留暂停，新局等新坐标到达再定位。"""
+        if new_battle:
+            self.follow_paused = False
+            self._pan_position = self._terminal_press = None
+            self.viewport().unsetCursor()
+        self._fit_locked = self.follow_active
         self.display_settings_changed.emit()
 
     def set_follow_player(self, on: bool) -> None:
+        on = bool(on)
         if on:
             self.set_fixed_crop(False)
-        self.settings.follow_player = bool(on)
+        was_following = self.settings.follow_player
+        self.settings.follow_player = on
+        self.follow_paused = False
         if on:
             self._fit_locked = True
             self._layout_follow_grid()
@@ -815,12 +893,14 @@ class MapView(QGraphicsView):
         elif self._fixed_grid.isVisible() and not self.fixed_crop:
             self._fixed_grid.hide()
             self.viewport().update()
+        if was_following != on:
+            self.follow_player_changed.emit(on)
         self.display_settings_changed.emit()
 
     def set_follow_zoom(self, multiplier: float) -> None:
         low, high = FOLLOW_ZOOM_RANGE
         self.follow_zoom = min(high, max(low, multiplier))
-        if self.settings.follow_player:
+        if self.follow_active:
             self.refresh_display()
 
     def _update_follow_scale(self) -> None:
@@ -844,7 +924,8 @@ class MapView(QGraphicsView):
             self.viewport().update()
 
     def show_whole_map(self) -> None:
-        self.set_fixed_crop(False)
+        if not self.adaptive.active:
+            self.set_fixed_crop(False)
         self.user_adjusted_view()
         self.fit_whole_map()
 
@@ -852,12 +933,16 @@ class MapView(QGraphicsView):
         if self.fixed_crop == enabled:
             return
         self.fixed_crop = enabled
+        was_following = self.settings.follow_player
         if enabled:
             self.settings.follow_player = False
+            self.follow_paused = False
             self._pan_position = None
             self.viewport().unsetCursor()
         if not self._layout_fixed_crop():
             self.fit_whole_map()
+        if enabled and was_following:
+            self.follow_player_changed.emit(False)
         self.fixed_crop_changed.emit(enabled)
         self.display_settings_changed.emit()
 
@@ -874,11 +959,13 @@ class MapView(QGraphicsView):
             return
         self._radio_info = info
         self._fixed_frame = fixed_map_frame(info, self._public_level)
+        if self.adaptive.active:
+            return
         if self.fixed_crop:
             if not self._layout_fixed_crop():
                 self.fit_whole_map()
             self.display_settings_changed.emit()
-        elif self.settings.follow_player:
+        elif self.follow_active:
             self._layout_follow_grid()
             self.viewport().update()
         elif self._fixed_grid.isVisible():
@@ -886,16 +973,18 @@ class MapView(QGraphicsView):
             self.viewport().update()
 
     def clear_map_grid(self) -> None:
+        was_adaptive = self.adaptive.active
+        self.adaptive.clear()
         self._radio_info = None
         self._fixed_frame = None
         self._public_level = None
         was_cropped = self._fixed_crop_applied
         if was_cropped or self._fixed_grid.isVisible():
             self._clear_fixed_crop_layout()
-        if was_cropped:
+        if was_cropped or was_adaptive:
             self.fit_whole_map()
             self.display_settings_changed.emit()
-        elif self.settings.follow_player:
+        elif self.follow_active:
             self.viewport().update()
 
     def set_task_crop(self, bounds) -> None:
@@ -927,7 +1016,7 @@ class MapView(QGraphicsView):
 
     def _layout_follow_grid(self) -> bool:
         """Show the shared grid over the full map scene, clipped at paint time."""
-        if not (self.settings.follow_player and self._fixed_grid_ready()):
+        if not (self.follow_active and self._fixed_grid_ready()):
             if self._fixed_grid.isVisible() and not self.fixed_crop:
                 self._fixed_grid.hide()
             return False
@@ -951,7 +1040,7 @@ class MapView(QGraphicsView):
         self.setTransform(transform)
 
     def _layout_fixed_crop(self, *, preserve_location: bool = False) -> bool:
-        if not (self.fixed_crop and self._fixed_grid_ready()):
+        if not (self.fixed_crop and not self.adaptive.active and self._fixed_grid_ready()):
             if self._fixed_crop_applied or self._fixed_grid.isVisible():
                 self._clear_fixed_crop_layout()
             return False
@@ -1079,9 +1168,17 @@ class MapView(QGraphicsView):
 
     def fit_whole_map(self) -> None:
         """完整底图顶部对齐；普通视角只显示整图，不再拟合任务活动区。"""
+        self._arcade_preview = None
+        self._fit_square_view(.5, .5, 1.)
+
+    def set_arcade_preview(self, square) -> None:
+        if square:
+            self._arcade_preview = square
+            self._fit_square_view(*square)
+
+    def _fit_square_view(self, cx, cy, side) -> None:
         if self.fixed_crop_active() or self._base is None:
             return
-        cx, cy, side = .5, .5, 1.0
         vp = self.viewport()
         vw, vh = max(1, vp.width()), max(1, vp.height())
         square = min(vw, vh)
@@ -1094,7 +1191,7 @@ class MapView(QGraphicsView):
         world_top = cy - side / 2.0
         visible_h = vh / scale / max(self._img_h, 1.0)   # 视口高度换算成归一化高度
         self.centerOn(cx * self._img_w, (world_top + visible_h / 2.0) * self._img_h)
-        self._strip_h = max(0, vh - square)
+        self._strip_h = max(0, vh - square) if side == 1 else 0
         self._refresh_fitted_view()
 
     # ---- 缩放 ----
@@ -1163,6 +1260,9 @@ class MapView(QGraphicsView):
                 self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
         if self._pan_position is not None:
             delta = pos - self._pan_position
+            if self.follow_active and delta.manhattanLength() < QApplication.startDragDistance():
+                e.accept()
+                return
             self._pan_position = pos
             if not delta.isNull():
                 self.user_adjusted_view()
@@ -1189,7 +1289,7 @@ class MapView(QGraphicsView):
             self.viewport().unsetCursor()
             pos = e.position().toPoint()
             if pressed is not None and (pos - pressed).manhattanLength() < QApplication.startDragDistance():
-                self._set_bomb_target_at(pos)      # 点一下: 放/移/清除火控点
+                self._set_bomb_target_at(pos, exact=bool(e.modifiers() & Qt.ShiftModifier))
             e.accept()
             return
         if e.button() == Qt.MouseButton.LeftButton and self._select_origin is not None:
@@ -1242,12 +1342,26 @@ class MapView(QGraphicsView):
         if not self._scheme or not self._marker_items:
             return False
         changed = False
+        moved = {}
         for it in list(self._marker_items.values()):
+            old = it.marker.cx, it.marker.cy
             if it.sync_marker_pos():
+                area = self._sniper_sites.get(it.marker.id)
+                if area:
+                    try:
+                        moved[area.id] = relocate(area, it.marker)
+                    except ValueError:
+                        it.marker.cx, it.marker.cy = old
+                        it.setToolTip(it._tip())
+                        continue
                 changed = True
+        if moved:
+            self._scheme.areas = [moved.get(a.id, a) for a in self._scheme.areas]
+            self._rebuild_areas()
         self._relayout_markers()
         if not changed:
             return False
+        self._update_sniper_sites()
         try:
             self.win.persist_schemes()           # 松手才写盘(拖动过程中别每像素一次 I/O)
         except Exception:                        # noqa: BLE001 - 落盘失败不该打断界面
@@ -1269,7 +1383,7 @@ class MapView(QGraphicsView):
             self.cancel_connect()              # Esc 取消连线
             return
         if e.key() == Qt.Key.Key_Escape and self._bomb_target is not None:
-            self.clear_bomb_target()           # Esc 清除火控点
+            self.fire.command("clear")
             return
         if (e.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace)
                 and e.modifiers() == Qt.KeyboardModifier.NoModifier):
@@ -1303,7 +1417,7 @@ class MapView(QGraphicsView):
     def apply_wheel_zoom(self, factor):
         # After the first replay zoom, avoid rebuilding unrelated sidebar pages.
         already_manual = (getattr(self, 'replay_workspace', None) is not None
-                          and self._fit_locked and not self.settings.follow_player
+                          and self._fit_locked and not self.follow_active
                           and not self._fixed_grid.isVisible())
         if not self._area_editor and not already_manual:
             self.user_adjusted_view()
@@ -1317,6 +1431,7 @@ class MapView(QGraphicsView):
     # ---- 底图 ----
     def set_scene_name(self, scene: str | None):
         if scene != self._scene_name:
+            self.fire.nav.reset()
             self.cancel_area_edit()
             self.set_spawn_areas(())
             self.clear_bomb_target()
@@ -1351,6 +1466,8 @@ class MapView(QGraphicsView):
             self._redraw_teammate_deaths()
         if new_scene:
             # 换图/换场景: 旧场景的归一化坐标在新底图上没有意义
+            self.fire.nav.reset()
+            self._zone_candidates.reset()
             self.clear_bomb_target()
         self._refresh_fire_control_guides(self._last_objs)
         self._refresh_bomb_target(self._last_objs)
@@ -1361,11 +1478,13 @@ class MapView(QGraphicsView):
             self._area_editor.redraw()
         if not self.fixed_crop and self._fixed_crop_applied:
             self._clear_fixed_crop_layout()
+        if self.adaptive.active:
+            return
         if self.fixed_crop:
             if not self._layout_fixed_crop():
                 self.fit_whole_map()
             return
-        if self.settings.follow_player:
+        if self.follow_active:
             self._layout_follow_grid()
             if (first or new_scene) and self._area_editor is None and (
                     self._player_obj is None or self._objs_stale):
@@ -1392,12 +1511,16 @@ class MapView(QGraphicsView):
             self._base = None
         self._set_banner(message)
 
-    def clear_objects(self) -> None:
+    def clear_objects(self, *, keep_zone_ghosts: bool = False, now: float | None = None) -> None:
         """**彻底**清空地图对象(离线选图/换图时用)。
 
         注意与"空帧"的区别: 空帧(游戏在部署/阵亡界面, `/map_obj.json` 返回 0 字节)
-        只是**这一帧没有数据**, 见 `set_map_objects` —— 那时必须保留上一帧, 不能把地图清空。
+        只是**这一帧没有数据**, 见 `set_map_objects`。超过保留时限清理过期单位时传
+        `keep_zone_ghosts=True`，只清掉单位和缓存、保留当前局战区残影及倒计时；
+        换图/换局仍用默认的彻底清空，把残影也清掉。
         """
+        if self.adaptive.active:
+            self.adaptive.freeze()
         self._last_objs = []
         self._unit_prev.clear()
         self._unit_current.clear()
@@ -1407,30 +1530,64 @@ class MapView(QGraphicsView):
         self._record_flight_position(None)
         self.clear_fire_control_guides()
         self._bomb_target = None
+        self.fire.nav.reset()
         self._terminal_press = None
         self._clear_bomb_items()
         self._zone_sweep_timer.stop()
         self._zone_sweeps.clear()
-        self._zone_tracker.reset()
+        if keep_zone_ghosts:
+            self._zone_tracker.expire(monotonic() if now is None else now)
+        else:
+            self._zone_tracker.reset()
+            self._zone_candidates.reset()
         self._zone_ghost_labels.clear()
         self._zone_ghost_timer.stop()
         self._fire_control_timer.stop()
         self._fire_control_items.clear()
         self._fire_control_red = True
         self._public_layout = False
+        if self._arcade_preview:
+            self.fit_whole_map()
         self._objs_stale = False
         for it in self._obj_items:
             self._scene.removeItem(it)
         self._obj_items.clear()
+        self._air_spawns.clear()
         self._player_obj = None
         self._guard_item = None
         self.refresh_annotation_proximity()
         self._set_banner(None)
+        if keep_zone_ghosts:
+            self._add_zone_ghosts(False, now)
+
+    def set_zone_respawn_seconds(self, seconds: float) -> None:
+        self._zone_tracker.set_respawn_seconds(seconds)
+
+    def _remove_zone_ghost_items(self) -> None:
+        for it in list(self._obj_items):
+            if it.data(0) != "zone_ghost":
+                continue
+            try:
+                self._scene.removeItem(it)
+            except RuntimeError:          # C++ 侧已销毁的图元
+                pass
+            self._obj_items.remove(it)
+        self._zone_ghost_labels.clear()
+
+    def expire_zone_ghosts(self, now: float | None = None) -> bool:
+        """只按时间撤销过期残影，不采样、也不改变残影列表以外的地图对象。"""
+        if not self._zone_tracker.expire(monotonic() if now is None else now):
+            return False
+        self._remove_zone_ghost_items()
+        self._zone_ghost_timer.stop()
+        self._add_zone_ghosts(self._public_layout, now)
+        return True
 
     def _set_objs_opacity(self, stale: bool) -> None:
         """没有实时数据的那一帧统一淡显(0.55), 免得把缓存当成实时情报, 并在视口内提示原因。"""
         self._objs_stale = bool(stale)
         if stale:
+            self.fire.nav.lost_at = None
             self.clear_fire_control_guides()
             self._refresh_bomb_target(self._last_objs)
         animate_zones = not stale and not self._public_layout and bool(self._zone_sweeps)
@@ -1445,7 +1602,7 @@ class MapView(QGraphicsView):
         alpha = 0.55 if stale else 1.0
         for it in self._obj_items:
             try:
-                it.setOpacity(0.0 if stale and it.data(0) == "teammate_heading" else alpha)
+                it.setOpacity(0.0 if stale and it.data(0) in ("teammate_heading", "zone_candidate") else alpha)
             except RuntimeError:          # C++ 侧已销毁的图元
                 pass
         self.refresh_spawn_fade()
@@ -1461,6 +1618,8 @@ class MapView(QGraphicsView):
         """
         objs = list(objs or ())
         if not objs or stale or public_layout:
+            if self.adaptive.active:
+                self.adaptive.freeze()
             self._record_flight_position(None)
             self._unit_prev.clear()
             self._unit_current.clear()
@@ -1482,6 +1641,7 @@ class MapView(QGraphicsView):
         for it in self._obj_items:
             self._scene.removeItem(it)
         self._obj_items.clear()
+        self._air_spawns.clear()
         self._guard_item = None
 
         # 分类（占领点是"点+icon=capture_zone"，不是线段，也不是普通单位）
@@ -1513,23 +1673,43 @@ class MapView(QGraphicsView):
             self._terminal_press = None
         if record_tracks and not stale and not public_layout:
             self._record_flight_position(players[0] if players else None)
-        follow = bool(players and self.settings.follow_player and not self._area_editor and not stale)
+            if self.adaptive.active:
+                self.adaptive.observe(players[0] if players else None, objs)
+        follow = bool(players and self.follow_active and not self._area_editor and not stale)
         if follow:
             self._update_follow_scale()
 
         # 渲染对象
+        route = [o for o in segs if o.type == "race_route"]
+        if public_layout and route:
+            path = QPainterPath()
+            path.moveTo(*self._seg_points(route[0])[:2])
+            for point in route:
+                path.lineTo(*self._seg_points(point)[2:])
+            pen = QPen(QColor("#ffde82"), 2, Qt.DashLine)
+            pen.setCosmetic(True)
+            course = self._scene.addPath(path, pen)
+            course.setZValue(5)
+            course.setToolTip(tr("竞速赛道"))
+            self._obj_items.append(course)
         for o in segs:
+            if o.type == "race_route":
+                continue
             it = self._add_segment(o); self._obj_items.append(it)
         for o in spawns:
-            it = self._add_spawn(o, large=public_layout and len(spawns) in (2, 4))
+            it = self._add_spawn(o, large=public_layout and len(spawns) in (2, 4)
+                                 and not any(s.type == "airfield" for s in segs))
             self._obj_items.append(it)
         for o in zones:
             self._obj_items.extend(self._add_zone(o))
         for o in targets:
             self._obj_items.append(self._add_air_target(o))
         if not stale and not public_layout:
-            self._zone_tracker.update([(target_kind(o), o.x, o.y) for o in targets
-                                       if target_kind(o) in ZONE_KINDS], monotonic())
+            live_zones = [(target_kind(o), o.x, o.y) for o in targets if target_kind(o) in ZONE_KINDS]
+            if record_tracks:
+                self._zone_tracker.update(live_zones, monotonic())
+            if self.settings.zone_candidates:
+                self._add_zone_candidates(live_zones)
         self._add_zone_ghosts(public_layout)
         for o in fire_controls:
             self._obj_items.append(self._add_fire_control(o))
@@ -1583,6 +1763,7 @@ class MapView(QGraphicsView):
         # "缓存/上一帧"的那一帧淡显, 实时帧恢复不透明
         self._set_objs_opacity(stale)
         self._refresh_fire_control_guides(objs)
+        self.fire.frame(record_tracks)
         self._refresh_bomb_target(objs)
 
     def _update_player_track(self, px: float, py: float, *, short_trail: bool):
@@ -1593,7 +1774,6 @@ class MapView(QGraphicsView):
         if st.dead:
             # 复活: 重置轨迹
             st.dead = False
-            self._clear_track_items(st)
             st.points.clear()
         now = monotonic()
         last = st.points[-1] if st.points else None
@@ -1601,48 +1781,48 @@ class MapView(QGraphicsView):
                      and (last.expires_at is None or last.expires_at > now))
         # 坐标跳变只断开轨迹。
         if connected and math.dist(last.position, (px, py)) / self._img_w > s.trail_jump_thresh:
-            self._clear_track_items(st)
             st.points.clear()
             connected = False
         expires_at = now + GROUND_BATTLE_AIRCRAFT_TRAIL_SECONDS if short_trail else None
         self._append_player_track(st, TrackPoint((px, py), expires_at), connected)
+        self._redraw_player_trail()
 
     def _append_player_track(self, st: TrackState, point: TrackPoint, connected: bool) -> None:
-        if connected:
-            prev = st.points[-1].position
-            px, py = point.position
-            segment_items = []
-            # 所有描边都在线芯下方，避免相邻线段的描边盖住转角。
-            for color, width, layer in (("#181818", 4.0, 27.0), ("#ffffff", 2.0, 28.0)):
-                pen = QPen(QColor(color), width)
-                pen.setCosmetic(True)
-                pen.setCapStyle(Qt.RoundCap)
-                item = self._scene.addLine(prev[0], prev[1], px, py, pen)
-                item.setZValue(layer)
-                item.setVisible(self.settings.player_trail)
-                segment_items.append(item)
-            point.segment = tuple(segment_items)
-            if point.expires_at is not None and not self._trail_timer.isActive():
-                self._trail_timer.start()
+        point.segment = connected and bool(st.points)
+        if point.segment and point.expires_at is not None and not self._trail_timer.isActive():
+            self._trail_timer.start()
         st.points.append(point)
         if len(st.points) > self.settings.trail_max:
             st.points.popleft()
             if st.points:
-                self._remove_track_segment(st.points[0])
+                st.points[0].segment = False
+
+    def _redraw_player_trail(self):
+        # 最多 1500 个点共用一对图元，过期、跳变和车型切换处重新起笔。
+        path = QPainterPath()
+        track = self._tracks.get("__player__")
+        if track is not None:
+            for point in track.points:
+                if point.segment:
+                    path.lineTo(*point.position)
+                else:
+                    path.moveTo(*point.position)
+        for item in self._player_trail_items:
+            item.setPath(path)
+            item.setVisible(self.settings.player_trail)
 
     def player_trail_snapshot(self):
         track = self._tracks.get("__player__")
         if track is None:
             return None
         points = tuple((point.position[0] / self._img_w, point.position[1] / self._img_h,
-                        point.expires_at, bool(point.segment)) for point in track.points)
+                        point.expires_at, point.segment) for point in track.points)
         return points, track.dead
 
     def restore_player_trail(self, snapshot) -> None:
-        old = self._tracks.pop("__player__", None)
-        if old is not None:
-            self._clear_track_items(old)
         if snapshot is None:
+            self._tracks.pop("__player__", None)
+            self._redraw_player_trail()
             return
         points, dead = snapshot
         track = TrackState()
@@ -1652,15 +1832,7 @@ class MapView(QGraphicsView):
             self._append_player_track(track, point, connected and (expires_at is None or expires_at > now))
         track.dead = dead
         self._tracks["__player__"] = track
-
-    def _remove_track_segment(self, point: TrackPoint) -> None:
-        for item in point.segment:
-            self._scene.removeItem(item)
-        point.segment = ()
-
-    def _clear_track_items(self, st: TrackState):
-        for point in st.points:
-            self._remove_track_segment(point)
+        self._redraw_player_trail()
 
     def _add_own_death_cross(self, px: float, py: float):
         if not self.settings.own_deaths:
@@ -1733,13 +1905,17 @@ class MapView(QGraphicsView):
         if teammate_changed:
             self._redraw_teammate_trail()
         timed_player_segments = False
+        player_changed = False
         for track in self._tracks.values():
             for point in track.points:
                 if point.segment and point.expires_at is not None:
                     if point.expires_at <= now:
-                        self._remove_track_segment(point)
+                        point.segment = False
+                        player_changed = True
                     else:
                         timed_player_segments = True
+        if player_changed:
+            self._redraw_player_trail()
         if not (timed_player_segments or self._teammate_segments or self._teammate_aircraft_segments):
             self._trail_timer.stop()
 
@@ -1865,6 +2041,16 @@ class MapView(QGraphicsView):
     def _add_segment(self, o: MapObj) -> QGraphicsLineItem:
         sx, sy, ex, ey = self._seg_points(o)
         col = QColor(o.color or "#999")
+        if o.type == "airfield":
+            it = make_runway(sx, sy, ex, ey, col)
+            if o.icon in ("reload", "field"):
+                name = tr("补给机场") if o.icon == "reload" else tr("机场")
+                it.setToolTip(name + " · " + tr("跑道长度示意"))
+                it.setZValue(9)
+            else:
+                it.setToolTip(tr("机场"))
+            self._scene.addItem(it)
+            return it
         pen = QPen(col, 3.5)
         pen.setCapStyle(Qt.RoundCap)
         it = QGraphicsLineItem(sx, sy, ex, ey)
@@ -1883,13 +2069,83 @@ class MapView(QGraphicsView):
         if o.x is None:
             return self._add_segment(o)
         px, py = o.x * self._img_w, o.y * self._img_h
-        it = make_spawn_item(o.color or "#999999", large=large)
+        kind = spawn_type(o)
+        it = make_spawn_item(o.color or "#999999", kind=kind, large=large)
         it.setPos(px, py)
         it.setZValue(8.0)
-        name = tr(OBJ_TYPES.get(o.type, ("出生点", ""))[0])
+        name = tr(OBJ_TYPES.get(kind, ("出生点", ""))[0])
+        if self._public_layout:
+            name = tr({"assault": "攻击机出生点", "interceptor": "截击机出生点",
+                       "heavy": "远程轰炸机出生点", "carrier": "航母起飞"}.get(o.icon, name))
         it.setToolTip(f"[{name}] {o.color}")
+        if kind in ("respawn_base_fighter", "respawn_base_bomber"):
+            if self._public_layout:
+                it.setData(1, it.pos())
+            if o.dx or o.dy:
+                it.setRotation(o.heading_deg)
+            self._air_spawns.append((it, kind, (o.color or "").lower(), it.toolTip()))
         self._scene.addItem(it)
         return it
+
+    def _separate_air_spawns(self):
+        """同阵营战斗机和轰炸机起点相距很近。缩小时共用图标，放大后仍在原位。"""
+        fighters = []
+        if self._public_layout:
+            # 保留真实坐标。仅在跑道会被遮挡时向旁边挪开剪影，用细线指向出生点。
+            shown = []
+            runways = [it.line() for it in self._obj_items if it.data(0) == "airfield"]
+            for item, kind, color, tip in self._air_spawns:
+                origin = item.data(1)
+                item.setPos(origin)
+                leader = getattr(item, "_leader", None)
+                if leader is not None:
+                    leader.hide()
+                item.setToolTip(tip)
+                threshold = self.px_to_scene(item.boundingRect().width() * .85)
+                for other, team in shown:
+                    if color == team and (other.data(1)-origin).manhattanLength() < threshold*1.25:
+                        other.setToolTip(other.toolTip() + "\n" + tip)
+                        item.hide()
+                        break
+                else:
+                    item.show()
+                    shown.append((item, color))
+                    for line in runways:
+                        dx, dy = line.dx(), line.dy()
+                        length = max(.001, line.length())
+                        offset = origin - line.center()
+                        along = (offset.x()*dx + offset.y()*dy)/length
+                        across = (offset.x()*dy - offset.y()*dx)/length
+                        gap = self.px_to_scene(18)
+                        if abs(along) > length/2 + gap or abs(across) >= gap:
+                            continue
+                        shift = math.copysign(gap, across) - across
+                        item.setPos(origin.x()+dy/length*shift, origin.y()-dx/length*shift)
+                        if leader is None:
+                            pen = QPen(QColor(color), 1.5)
+                            pen.setCosmetic(True)
+                            leader = item._leader = self._scene.addLine(0, 0, 0, 0, pen)
+                            leader.setZValue(7)
+                            self._obj_items.append(leader)
+                        leader.setLine(origin.x(), origin.y(), item.x(), item.y())
+                        leader.show()
+                        break
+            return
+        for item, kind, color, tip in self._air_spawns:
+            if kind == "respawn_base_fighter":
+                item.setToolTip(tip)
+                fighters.append((item, color))
+        for item, kind, color, tip in self._air_spawns:
+            if kind != "respawn_base_bomber":
+                continue
+            threshold = self.px_to_scene(item.boundingRect().width())
+            for fighter, team in fighters:
+                if color and color == team and math.hypot(fighter.x() - item.x(), fighter.y() - item.y()) < threshold:
+                    fighter.setToolTip(fighter.toolTip() + "\n" + tip)
+                    item.hide()
+                    break
+            else:
+                item.show()
 
     def _blink_fire_control(self) -> None:
         self._fire_control_red = not self._fire_control_red
@@ -1914,18 +2170,6 @@ class MapView(QGraphicsView):
                 self._flight_delta = (dx, dy)
 
     # ---- 距离 / 转向提示 ----
-    def set_ccrp_turn_hint(self, on: bool) -> None:
-        """勾选框：在 CCRP 目标旁显示左/右偏多少度才对得上目标。"""
-        on = bool(on)
-        if on == self._ccrp_turn_hint:
-            return
-        self._ccrp_turn_hint = on
-        if self._last_objs:
-            self._refresh_fire_control_guides(self._last_objs)
-
-    def ccrp_turn_hint(self) -> bool:
-        return self._ccrp_turn_hint
-
     def _metres_per_pixel(self) -> tuple[float, float] | None:
         """地图 1 像素等于多少米（x、y 各一个系数）。
 
@@ -2036,6 +2280,54 @@ class MapView(QGraphicsView):
         degrees = abs(offset)
         return f"{side} {degrees:.0f}°" if degrees >= 10.0 else f"{side} {degrees:.1f}°"
 
+    def _guide_line(self, start, end, color: str, style=Qt.SolidLine) -> QGraphicsLineItem:
+        pen = QPen(QColor(color), 1.5)
+        pen.setCosmetic(True)
+        pen.setStyle(style)
+        line = self._scene.addLine(*start, *end, pen)
+        line.setZValue(6.0)
+        line.setAcceptedMouseButtons(Qt.NoButton)
+        return line
+
+    def _draw_approach(self, player: MapObj, approach, item, guides, *, manual: bool) -> None:
+        """游戏 SPI 和中键共用一条进场路线。标记留在原处，距离、偏角跟随当前航点。"""
+        threshold, outer = approach
+        extension = QLineF(*threshold, *outer)
+        if any(line.pen().style() == Qt.DashLine and line.line() == extension
+               for line in self._fire_control_guides):
+            item.set_info("")  # 同跑道已有 SPI 路线和标签
+            return
+        position = (player.x * self._img_w, player.y * self._img_h)
+        scale = self._metres_per_pixel()
+        waypoint = approach_waypoint(position, approach, scale)
+        if waypoint is None:
+            item.set_info("")
+            return
+        x, y = waypoint[0] / self._img_w, waypoint[1] / self._img_h
+        offset = self._turn_offset(self._bearing_deg(player, x, y), self._course_heading_deg())
+        color = "#ffd23f" if manual else "#ff9898"
+        if offset is not None and abs(offset) <= 1.0:
+            color = "#63e68a"
+        direct = self._guide_line(position, waypoint, color)
+        axis = self._guide_line(threshold, outer, RUNWAY_GUIDE_COLOR, Qt.DashLine)
+        guides.extend((direct, axis))
+        if waypoint == outer:
+            # 圆环属于延长线，换图、撤标、数据过期时一并移除。
+            ring = QGraphicsEllipseItem(-5, -5, 10, 10, axis)
+            ring.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            ring.setPos(*outer)
+            ring.setPen(QPen(QColor(RUNWAY_GUIDE_COLOR), 2))
+            ring.setBrush(QColor("#112532"))
+            ring.setAcceptedMouseButtons(Qt.NoButton)
+        parts = [tr("进场点") if waypoint == outer else tr("跑道入口")]
+        distance = self._distance_m(player, x, y)
+        if distance is not None:
+            parts.append(self._format_distance(distance))
+        hint = self._format_turn(offset)
+        if hint:
+            parts.append(hint)
+        item.set_info(" · ".join(parts), color, above=outer[1] > threshold[1])
+
     def _refresh_fire_control_guides(self, objs: list[MapObj]) -> None:
         self.clear_fire_control_guides()
         markers = self._fire_control_items
@@ -2066,34 +2358,26 @@ class MapView(QGraphicsView):
             target = (target_obj.x * width, target_obj.y * height)
             approach = runway_approach(position, target, runways, width, height,
                                        metres_per_pixel=scale)
-            start, end = approach if approach is not None else (position, target)
-            if start == end:
-                continue
             if approach is not None:
-                color = "#63e4ef"
-            else:
-                aligned = movement is not None and course_aligned(
-                    self._metre_vector(*movement),
-                    self._metre_vector(*position),
-                    self._metre_vector(*target))
-                color = "#63e68a" if aligned else "#ff9898"
-            pen = QPen(QColor(color), 1.5)
-            pen.setCosmetic(True)
-            pen.setStyle(Qt.DashLine if approach else Qt.SolidLine)
-            line = self._scene.addLine(*start, *end, pen)
-            line.setZValue(6.0)
-            line.setAcceptedMouseButtons(Qt.NoButton)
-            self._fire_control_guides.append(line)
-            # 距离常显；转向提示只有勾选后才加（跑道引导是另一回事，不加转向）
+                self._draw_approach(player, approach, item, self._fire_control_guides, manual=False)
+                continue
+            if position == target:
+                item.set_info("")
+                continue
+            aligned = movement is not None and course_aligned(
+                self._metre_vector(*movement),
+                self._metre_vector(*position),
+                self._metre_vector(*target))
+            color = "#63e68a" if aligned else "#ff9898"
+            self._fire_control_guides.append(self._guide_line(position, target, color))
             parts = []
             distance = self._distance_m(player, target_obj.x, target_obj.y)
             if distance is not None:
                 parts.append(self._format_distance(distance))
-            if self._ccrp_turn_hint and approach is None:
-                offset = self._turn_offset(self._bearing_deg(player, target_obj.x, target_obj.y), heading)
-                hint = self._format_turn(offset)
-                if hint:
-                    parts.append(hint)
+            offset = self._turn_offset(self._bearing_deg(player, target_obj.x, target_obj.y), heading)
+            hint = self._format_turn(offset)
+            if hint:
+                parts.append(hint)
             item.set_info(" · ".join(parts), color)
 
     # ---- 轰炸目标(给没有 CCRP 的飞机人工瞄准) ----
@@ -2101,6 +2385,12 @@ class MapView(QGraphicsView):
         return self._bomb_target
 
     def set_bomb_target(self, x: float, y: float, attached: bool | None = None) -> None:
+        if self.fire.manual_point(x, y, attached):
+            return
+        self.fire.nav.clear()
+        self._place_bomb_target(x, y, attached)
+
+    def _place_bomb_target(self, x, y, attached):
         self._bomb_target = (min(1.0, max(0.0, float(x))), min(1.0, max(0.0, float(y))))
         if attached is not None:
             self._bomb_attached = bool(attached)
@@ -2112,6 +2402,10 @@ class MapView(QGraphicsView):
         self.set_bomb_target(point[0], point[1], attached=True)
 
     def clear_bomb_target(self) -> None:
+        self.fire.nav.clear()
+        self._remove_bomb_target()
+
+    def _remove_bomb_target(self):
         if self._bomb_target is None and not self._bomb_items:
             return
         self._bomb_target = None
@@ -2122,6 +2416,7 @@ class MapView(QGraphicsView):
     def _bombing_points(self, objs: list[MapObj] | None) -> list[MapObj]:
         return [o for o in (objs or [])
                 if not o.is_segment and o.x is not None and o.y is not None
+                and o.icon != "zone_candidate"
                 and ("bombing_point" == (o.type or "").lower()
                      or "bombing_point" == (o.icon or "").lower())]
 
@@ -2132,15 +2427,27 @@ class MapView(QGraphicsView):
         return (self._base is not None and self.overlay._online and not self._objs_stale
                 and not self._public_layout and not getattr(self.win, "_map_locked", False))
 
-    def _set_bomb_target_at(self, pos) -> None:
+    def _set_bomb_target_at(self, pos, exact=False) -> None:
         if not self._bomb_guidance_live() or not self.viewport().rect().contains(pos):
             return
-        if self._bomb_target is not None and self._bomb_items:
+        if not exact and self._bomb_target is not None and self._bomb_items:
             if (self.mapFromScene(self._bomb_items[0].pos()) - pos).manhattanLength() <= 15:
-                self.clear_bomb_target()       # 再点一下同一个点 = 取消
+                self.fire.command("clear")
                 return
         scene = self.mapToScene(pos)
         x, y = scene.x() / self._img_w, scene.y() / self._img_h
+        if exact:
+            self.fire.precise(x, y)
+            return
+        if self.fire.runway(x, y, RUNWAY_HIT_PX / max(self.transform().m11(), 1e-6)):
+            return
+        # 只吸附到可见跑道，缩小地图时仍能点中跑道两端。保存投影坐标，缩放不改变命中结果。
+        runway = nearest_runway((scene.x(), scene.y()), self._last_objs, self._img_w, self._img_h,
+                                hit_radius=RUNWAY_HIT_PX / max(self.transform().m11(), 1e-6))
+        if runway is not None:
+            px, py = runway[2]
+            self.set_bomb_target(px / self._img_w, py / self._img_h, attached=False)
+            return
         points = self._bombing_points(self._last_objs)
         if points:
             def gap(o: MapObj) -> float:
@@ -2217,7 +2524,7 @@ class MapView(QGraphicsView):
             self._clear_bomb_items()
             return
         points = self._bombing_points(objs)
-        if self._bomb_attached and points:
+        if self._bomb_attached and points and not self.fire.nav.selected:
             x0, y0 = self._bomb_target
             nearest = min(points, key=lambda o: math.hypot(o.x - x0, o.y - y0))
             if math.hypot(nearest.x - x0, nearest.y - y0) <= 0.03:
@@ -2240,6 +2547,13 @@ class MapView(QGraphicsView):
         if player is not None and player.x is not None and player.y is not None:
             position = (player.x * width, player.y * height)
             target = (x * width, y * height)
+            if live and not self._bomb_attached and self.fire.allow_approach():
+                approach = runway_approach(position, target, objs, width, height,
+                                           metres_per_pixel=self._metres_per_pixel())
+                if approach is not None:
+                    item.set_time("")
+                    self._draw_approach(player, approach, item, self._bomb_guides, manual=True)
+                    return
             distance = self._distance_m(player, x, y)
             if distance is not None:
                 parts.append(self._format_distance(distance))
@@ -2258,14 +2572,11 @@ class MapView(QGraphicsView):
                 self._metre_vector(*target))
             color = "#63e68a" if (live and aligned) else "#ffd23f"
             if live and position != target:
-                pen = QPen(QColor(color), 1.5)
-                pen.setCosmetic(True)
-                line = self._scene.addLine(*position, *target, pen)
-                line.setZValue(6.0)
-                line.setAcceptedMouseButtons(Qt.NoButton)
-                self._bomb_guides.append(line)
+                self._bomb_guides.append(self._guide_line(position, target, color))
         if self._bomb_attached:
             parts.insert(0, tr("轰炸点"))
+        elif self.fire.nav.selected and self.fire.nav.selected[0] == "enemy":
+            parts.insert(0, tr("敌方机场"))
         item.set_info(" · ".join(parts), color)
         item.set_time(self._release_countdown_text(player, x, y)
                       if player is not None and live else "")
@@ -2283,6 +2594,14 @@ class MapView(QGraphicsView):
 
     def _add_air_target(self, o: MapObj):
         kind = target_kind(o)
+        if self._public_layout and o.icon == "zone_candidate":
+            item = make_zone_candidate(kind == "bombing_point")
+            item.setPos(o.x * self._img_w, o.y * self._img_h)
+            item.setZValue(11)
+            name = tr("敌方轰炸战区") if kind == "bombing_point" else tr("我方防守战区")
+            item.setToolTip(tr("[{0}] 候选位置 · 离线预览", name))
+            self._scene.addItem(item)
+            return item
         # 明确的轰炸/防守类型决定敌我语义；碉堡保留数据源的阵营颜色。
         color = {"bombing_point": TEAM_COLORS["enemy"], "defending_point": TEAM_COLORS["friend"]}.get(
             kind, o.color or "#999999")
@@ -2295,19 +2614,40 @@ class MapView(QGraphicsView):
         self._scene.addItem(item)
         return item
 
-    def _add_zone_ghosts(self, public_layout: bool) -> None:
+    def _add_zone_candidates(self, live_zones) -> None:
+        for kind, x, y in self._zone_candidates.inactive(
+                self._radio_info, live_zones, self._zone_tracker.ghosts):
+            enemy = kind == "bombing_point"
+            item = make_zone_candidate(enemy)
+            item.setPos(x * self._img_w, y * self._img_h)
+            item.setZValue(8)
+            name = tr("敌方轰炸战区") if enemy else tr("我方防守战区")
+            item.setToolTip(tr("[{0}] 候选位置 · 尚未刷新", name))
+            self._scene.addItem(item)
+            self._obj_items.append(item)
+
+    def _add_zone_ghosts(self, public_layout: bool, now: float | None = None) -> None:
         """被摧毁战区留在原位的残影 + 刷新倒计时（随本帧对象一起重建）。"""
         self._zone_ghost_labels = []
         ghosts = [] if public_layout else list(self._zone_tracker.ghosts)
-        now = monotonic()
+        now = monotonic() if now is None else now
         for ghost in ghosts:
             color = TEAM_COLORS["enemy" if ghost.kind == "bombing_point" else "friend"]
             item, label = make_zone_ghost(color)
-            place_ghost_label(label, tr(countdown_text(ghost.remaining(now))))
+            place_ghost_label(label, ghost.label(now))
             item.setPos(ghost.x * self._img_w, ghost.y * self._img_h)
             item.setZValue(11.5)
+            item.setOpacity(0.55 if self._objs_stale else 1.0)
             name = tr("敌方轰炸战区") if ghost.kind == "bombing_point" else tr("我方防守战区")
-            item.setToolTip(tr("[{0}] 已摧毁 · 预计刷新倒计时（新战区可能出现在别处）", name))
+            low, high = ghost.window()
+            if low == high:
+                item.setToolTip(tr(
+                    "[{0}] 已摧毁 · 估算 {1} 后补刷。+ 表示已超出估算时间，仍未检测到新战区。"
+                    "补刷位置可能改变。", name, countdown_text(high)))
+            else:
+                item.setToolTip(tr(
+                    "[{0}] 后续补刷估算 {1}–{2}。≤ 表示已进入预计时段，+ 表示超时。补刷位置可能改变。",
+                    name, countdown_text(low), countdown_text(high)))
             self._scene.addItem(item)
             self._obj_items.append(item)
             self._zone_ghost_labels.append((label, ghost))
@@ -2319,9 +2659,10 @@ class MapView(QGraphicsView):
 
     def _tick_zone_ghosts(self) -> None:
         now = monotonic()
-        for label, ghost in self._zone_ghost_labels:
+        self.expire_zone_ghosts(now)
+        for label, ghost in list(self._zone_ghost_labels):
             try:
-                place_ghost_label(label, tr(countdown_text(ghost.remaining(now))))
+                place_ghost_label(label, ghost.label(now))
             except RuntimeError:          # C++ 侧已销毁的图元
                 pass
 
@@ -2399,7 +2740,13 @@ class MapView(QGraphicsView):
     def _add_zone(self, o: MapObj) -> list:
         """实心菱形表示已归属，争夺中在菱形内转动扇区。"""
         px, py = o.x * self._img_w, o.y * self._img_h
-        d = self.px_to_scene(shapes.zone_diameter())
+        # 高倍率下用本地点坐标画整组图元，避免 1.5 场景单位的黑边吞掉字母。
+        anchored = self.adaptive.active
+        anchor = QPointF(px, py)
+        if anchored:
+            px = py = 0.
+        units = float if anchored else self.px_to_scene
+        d = units(shapes.zone_diameter())
         r = d / 2.0
         items: list = []
         team_colors = {**TEAM_COLORS, "player": TEAM_COLORS["friend"]}
@@ -2417,7 +2764,7 @@ class MapView(QGraphicsView):
             QPointF(px, py + r), QPointF(px - r, py)]))
         diamond.setBrush(QBrush(QColor(fill_hex)))
         neutral = owner == "neutral" and not o.zone_contested
-        stroke_width = max(1.5, self.px_to_scene(2.0)) if neutral else self.px_to_scene(1.5)
+        stroke_width = max(1.5, units(2.0)) if neutral else units(1.5)
         pen = QPen(QColor(outline), stroke_width)
         if o.zone_contested:
             pen.setDashPattern([2.8, 1.6])
@@ -2426,7 +2773,7 @@ class MapView(QGraphicsView):
         diamond.setToolTip(tip)
         self._scene.addItem(diamond); items.append(diamond)
         if o.zone_contested:
-            inner = r - self.px_to_scene(2.5)
+            inner = r - units(2.5)
             clip = QPainterPath(QPointF(px, py - inner))
             clip.lineTo(px + inner, py)
             clip.lineTo(px, py + inner)
@@ -2446,7 +2793,7 @@ class MapView(QGraphicsView):
             txt = QGraphicsSimpleTextItem(label)
             f = txt.font()
             # 字号按屏幕像素换算为场景单位，保持缩放时的可读性。
-            f.setPixelSize(max(1, int(round(self.px_to_scene(shapes.ZONE_LABEL_PX)))))
+            f.setPixelSize(max(1, int(round(units(shapes.ZONE_LABEL_PX)))))
             f.setBold(True)
             txt.setFont(f)
             txt.setBrush(QBrush(QColor("#101010" if neutral else "#ffffff")))
@@ -2455,6 +2802,12 @@ class MapView(QGraphicsView):
             br = txt.boundingRect()
             txt.setPos(px - br.width() / 2.0, py - br.height() / 2.0)
             self._scene.addItem(txt); items.append(txt)
+        if anchored:
+            for item in items:
+                offset = item.pos()
+                item.setTransform(QTransform.fromTranslate(offset.x(), offset.y()))
+                item.setPos(anchor)
+                item.setFlag(QGraphicsItem.ItemIgnoresTransformations)
         return items
 
     def _animate_zone_sweeps(self) -> None:
@@ -2469,11 +2822,14 @@ class MapView(QGraphicsView):
 
     def _add_player(self, o: MapObj) -> QGraphicsPolygonItem:
         px, py = o.x * self._img_w, o.y * self._img_h
-        size = self.px_to_scene(shapes.player_len())     # 屏幕尺寸恒定
+        units = float if self.adaptive.active else self.px_to_scene
+        size = units(shapes.player_len())
         tri = QPolygonF([QPointF(0, -size / 2), QPointF(size * 0.30, size / 2), QPointF(-size * 0.30, size / 2)])
         it = QGraphicsPolygonItem(tri)
         it.setBrush(QBrush(QColor("#ffffff")))
-        it.setPen(QPen(QColor("#111111"), self.px_to_scene(2.0)))
+        it.setPen(QPen(QColor("#111111"), units(2.0)))
+        if self.adaptive.active:
+            it.setFlag(QGraphicsItem.ItemIgnoresTransformations)
         it.setPos(px, py); it.setZValue(PLAYER_LAYER)
         heading = shapes.heading_deg(o.dx, o.dy)
         if heading is None and self._last_player_xy is not None:
@@ -2486,8 +2842,8 @@ class MapView(QGraphicsView):
 
     # ---- 清理 ----
     def clear_trail(self):
-        for st in self._tracks.values():
-            self._clear_track_items(st)
+        self._tracks.clear()
+        self._redraw_player_trail()
         self._teammate_positions.clear()
         self._teammate_icon_losses.reset()
         self._teammate_death_matcher.reset()
@@ -2503,10 +2859,10 @@ class MapView(QGraphicsView):
         for it in self._event_items:
             self._scene.removeItem(it)
         self._event_items.clear()
-        self._tracks.clear()
 
     def on_reconnect(self):
         """重连或场景切换时清除轨迹与事件标记, 避重生直线。"""
+        self.adaptive.clear()
         self.set_task_crop(None)
         self.clear_trail()
         self._last_player_xy = None
@@ -2528,6 +2884,53 @@ class MapView(QGraphicsView):
         for item in selected:
             item.update()
 
+    def refresh_sniper_focus(self, *, relayout=False):
+        editing = isinstance(self._area_editor, SectorEditor)
+        if not self._sniper_sites and not editing:
+            self._focused_site = None
+            return
+        key = self._area_editor.marker.id if editing else self._hover_site
+        if not key:
+            selected = self._scene.selectedItems()
+            if len(selected) == 1 and isinstance(selected[0], MarkerItem):
+                key = selected[0].marker.id
+            elif len(selected) == 1 and isinstance(selected[0], AreaItem):
+                key = next((mid for mid, area in self._sniper_sites.items()
+                            if area.id == selected[0].area.id), None)
+        if not editing and key not in self._sniper_sites:
+            key = None
+        if key == self._focused_site and not relayout:
+            return
+        self._focused_site = key
+        for mid, area in self._sniper_sites.items():
+            dim = key is not None and key != mid
+            item = self._marker_items.get(mid)
+            if item is not None:
+                item.setOpacity(.32 if dim else 1.)
+            fan = self._area_items.get(area.id)
+            if fan is not None:
+                fan.setVisible(not dim and not editing)
+                layout_fan(fan, self._img_w, self._img_h, self._zoom, expanded=mid == key)
+
+    def _update_sniper_sites(self):
+        previous = self._sniper_sites
+        self._sniper_sites = linked_sectors(self._scheme)
+        if self._hover_site not in self._sniper_sites:
+            self._hover_site = None
+        self._focused_site = None
+        for mid, area in previous.items():
+            if mid not in self._sniper_sites:
+                old = self._area_items.get(area.id)
+                if old is not None:
+                    old.setScale(1.)
+                    old.show()
+        for mid, item in self._marker_items.items():
+            if mid in previous or mid in self._sniper_sites:
+                item.setOpacity(1.)
+                item.setAcceptHoverEvents(mid in self._sniper_sites)
+            item.setToolTip(item._tip())
+        self.refresh_sniper_focus(relayout=True)
+
     def _relayout_markers(self):
         for m_item in self._marker_items.values():
             x = m_item.marker.cx * self._img_w
@@ -2535,6 +2938,8 @@ class MapView(QGraphicsView):
             s = m_item.scale()                    # 图元带 scale, 居中偏移要跟着缩放
             m_item.setPos(QPointF(x, y) - m_item.boundingRect().center() * s)
         self._redraw_paths()
+        if self._sniper_sites:
+            self.refresh_sniper_focus(relayout=True)
 
     def make_marker_pixmap(self, type_: str, *, outline: bool = False) -> QPixmap:
         """地图标点图标(**固定高清源**, 绘制见 marker_icons.py)。
@@ -2554,10 +2959,10 @@ class MapView(QGraphicsView):
 
         距离按屏幕像素算，渐变与标点淡化共用 `_annotation_opacity`；非实时帧在 0.55 的基础上再乘。
         """
+        self._separate_air_spawns()
         base = 0.55 if self._objs_stale else 1.0
         player = self._player_obj
-        near = (player is not None and not self._objs_stale
-                and player.x is not None and player.y is not None)
+        near = (player is not None and player.x is not None and player.y is not None)
         px = player.x * self._img_w if near else 0.0
         py = player.y * self._img_h if near else 0.0
         inner = self.px_to_scene(SPAWN_FADE_INNER_PX)
@@ -2601,7 +3006,7 @@ class MapView(QGraphicsView):
         radius = self.px_to_scene(shapes.player_len() / 2 + 3.0)
         rect = QRectF(x - radius, y - radius, 2 * radius, 2 * radius)
         areas = chain(self._area_items.values(), self._spawn_area_items)
-        self._area_boundaries.show_boundaries(rect, (item for item in areas if item.boundary_near(rect)))
+        self._area_boundaries.show_boundaries(rect, (item for item in areas if item.isVisible() and item.scale() == 1 and item.boundary_near(rect)))
 
     def _marker_screen_px(self) -> float:
         """标点当前应有的**屏幕**像素尺寸: 随缩放, 14~24px 封底封顶。"""
@@ -2645,6 +3050,9 @@ class MapView(QGraphicsView):
         self.interaction_changed.emit()
 
     def _rebuild_markers(self):
+        self._hover_site = None
+        self._sniper_sites = {}
+        self._focused_site = None
         selected = {it.marker.id for it in self._scene.selectedItems() if isinstance(it, MarkerItem)}
         for it in list(self._marker_items.values()):
             self._scene.removeItem(it)
@@ -2662,6 +3070,7 @@ class MapView(QGraphicsView):
             it.setSelected(m.id in selected)
         self._apply_marker_scale()        # 新图元的 scale 默认是 1, 先套上当前尺寸再定位
         self._relayout_markers()
+        self._update_sniper_sites()
 
     def current_scheme(self) -> Scheme | None:
         return self._scheme
@@ -2688,6 +3097,7 @@ class MapView(QGraphicsView):
                 item = AreaItem(area, self._img_w, self._img_h, selectable=True)
                 self._scene.addItem(item)
                 self._area_items[area.id] = item
+        self._update_sniper_sites()
         self.refresh_annotation_proximity()
 
     def area_creation_menu(self, parent):
@@ -2714,6 +3124,30 @@ class MapView(QGraphicsView):
                 shapes_menu.addAction(tr(shape_label), lambda k=kind, m=mode: draw(k, m))
         return menu
 
+    def add_sector_actions(self, menu, marker):
+        existing = self._sniper_sites.get(marker.id)
+        title = tr("调整狙击扇形…") if existing else tr("绘制狙击扇形…")
+        menu.addAction(title, lambda: self.start_sector_edit(marker))
+        if existing:
+            menu.addAction(tr("删除狙击扇形"), lambda: self._save_area_change(existing, None))
+
+    def start_sector_edit(self, marker):
+        item = self._marker_items.get(marker.id)
+        if (self._scheme is None or self._base is None or marker.type != 'sniper'
+                or not item or item.marker is not marker):
+            return
+        existing = self._sniper_sites.get(marker.id)
+        if not existing and len(self._scheme.areas) >= MAX_AREAS:
+            self._hint(tr('每套方案最多保存 {0} 个区域', MAX_AREAS), 4000)
+            return
+        self.end_editing()
+        self._quick_press = self._drag_anchor = self._hover_site = None
+        self._scene.clearSelection()
+        item.setSelected(True)
+        self._area_editor = SectorEditor(self, marker, existing)
+        self.refresh_sniper_focus(relayout=True)
+        self.interaction_changed.emit()
+
     def start_area_edit(self, kind, mode, existing=None):
         if self._scheme is None or self._base is None:
             return
@@ -2732,10 +3166,17 @@ class MapView(QGraphicsView):
         if self._area_editor:
             editor, self._area_editor = self._area_editor, None
             editor.close()
+            if isinstance(editor, SectorEditor):
+                self._hover_site = None
+                self.refresh_sniper_focus(relayout=True)
             self._hint(tr("已取消区域绘制"), 3000)
             self.interaction_changed.emit()
 
     def add_area_actions(self, menu, area):
+        owner = next((mid for mid, fan in self._sniper_sites.items() if area is fan), None)
+        if owner in self._marker_items:
+            self.add_sector_actions(menu, self._marker_items[owner].marker)
+            return
         types = menu.add_submenu(tr("更改区域类型"))
         for kind, label in AREA_TYPES.items():
             action = types.addAction(tr(label), lambda k=kind: self._change_area_type(area, k))
@@ -2828,8 +3269,10 @@ class MapView(QGraphicsView):
         if self._scheme is None:
             return None
         selected = self._scene.selectedItems()
-        return scheme_edit.selection(self._scheme, {i.marker.id for i in selected if isinstance(i, MarkerItem)},
-                                     {i.area.id for i in selected if isinstance(i, AreaItem)})
+        mids = {i.marker.id for i in selected if isinstance(i, MarkerItem)}
+        aids = {i.area.id for i in selected if isinstance(i, AreaItem)}
+        aids.update(self._sniper_sites[mid].id for mid in mids if mid in self._sniper_sites)
+        return scheme_edit.selection(self._scheme, mids, aids)
 
     def delete_selected_annotations(self):
         scheme = self._scheme
@@ -2838,6 +3281,7 @@ class MapView(QGraphicsView):
         selection = self._scene.selectedItems()
         markers = {item.marker.id for item in selection if isinstance(item, MarkerItem)}
         areas = {item.area.id for item in selection if isinstance(item, AreaItem)}
+        areas.update(self._sniper_sites[mid].id for mid in markers if mid in self._sniper_sites)
         links = set()
         for item in selection:
             if isinstance(item, SchemePathItem):
@@ -2937,8 +3381,12 @@ class MapView(QGraphicsView):
         for scheme in self._references:
             points = {m.id: QPointF(m.cx * self._img_w, m.cy * self._img_h) for m in scheme.markers}
             types = {m.id: m.type for m in scheme.markers}
+            fans = {area.id for area in linked_sectors(scheme).values()}
             for area in scheme.areas:
-                AreaItem(area, self._img_w, self._img_h).setParentItem(group)
+                item = AreaItem(area, self._img_w, self._img_h)
+                if area.id in fans:
+                    layout_fan(item, self._img_w, self._img_h, self._zoom)
+                item.setParentItem(group)
             for link, reverse in visible_link_pairs(scheme.paths):
                 a, b = link.from_id, link.to_id
                 if a in points and b in points:
@@ -2985,6 +3433,8 @@ class MapView(QGraphicsView):
         if isinstance(item, MarkerItem):
             _edit = QAction(tr("编辑标点..."), menu); _edit.triggered.connect(lambda: self._edit_clicked_marker(item))
             menu.addAction(_edit)
+            if item.marker.type == 'sniper':
+                self.add_sector_actions(menu, item.marker)
             _del = QAction(tr("删除标点"), menu); _del.triggered.connect(lambda: self._delete_markeritem(item))
             menu.addAction(_del)
             # 连线改成**点选目标点**(原来弹一串"点1 (a1b2c3)"根本认不出谁是谁)
@@ -3002,6 +3452,8 @@ class MapView(QGraphicsView):
                 add.addAction(act)
         menu.addMenu(self.area_creation_menu(menu))
         for hit in hits:
+            if isinstance(item, MarkerItem) and hit.area is self._sniper_sites.get(item.marker.id):
+                continue
             number = self._scheme.areas.index(hit.area) + 1
             self.add_area_actions(menu.add_submenu(f"{tr(AREA_TYPES[hit.area.type])} {number}"), hit.area)
         self._add_clipboard_actions(menu, selected, pos)
@@ -3040,10 +3492,8 @@ class MapView(QGraphicsView):
 
     def refresh_display(self):
         """开关改变后立即重绘，不依赖后续游戏帧。"""
-        for track in self._tracks.values():
-            for point in track.points:
-                for item in point.segment:
-                    item.setVisible(self.settings.player_trail)
+        for item in self._player_trail_items:
+            item.setVisible(self.settings.player_trail)
         for item in self._teammate_trail_items:
             item.setVisible(self.settings.teammate_trails)
         self._refresh_death_marker_visibility()
@@ -3138,7 +3588,8 @@ class MapView(QGraphicsView):
             if cb.currentIndex() >= 0:
                 m.type = cb.currentData()
             m.label = le.text(); m.note = te.toPlainText()
-            it.setPixmap(self.make_marker_pixmap(m.type)); it.setToolTip(it._tip())
+            it.setPixmap(self.make_marker_pixmap(m.type))
+            self._update_sniper_sites()
             self._redraw_paths()
             self.win.persist_schemes()
 
@@ -3148,7 +3599,12 @@ class MapView(QGraphicsView):
             self.cancel_connect()
         self._scheme.paths = [p for p in self._scheme.paths if p.from_id != m.id and p.to_id != m.id]
         self._scheme.markers = [x for x in self._scheme.markers if x.id != m.id]
+        area = self._sniper_sites.get(m.id)
+        if area:
+            self._scheme.areas.remove(area)
         self._rebuild_markers()
+        if area:
+            self._rebuild_areas()
         self.win.persist_schemes()
 
     def _start_connect(self, src: MarkerItem):

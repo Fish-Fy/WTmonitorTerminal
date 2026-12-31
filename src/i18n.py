@@ -1,7 +1,7 @@
 """Display language and message formatting for the desktop and phone mirror."""
 
 from .locale_en import MESSAGES
-from .locale_maps import MAP_NAMES
+from .locale_maps import DISPLAY_NAMES, MAP_NAMES
 
 DEFAULT_LANGUAGE = "zh-CN"
 LANGUAGES = (("zh-CN", "简体中文"), ("en", "English"))
@@ -28,8 +28,9 @@ def tr(message: str, *values, locale: str | None = None) -> str:
 
 
 def map_name(scene: str) -> str:
-    return MAP_NAMES.get(scene, scene) if _language == "en" else scene
+    return (MAP_NAMES if _language == "en" else DISPLAY_NAMES).get(scene, scene)
 
 
 def matches_map(scene: str, query: str) -> bool:
-    return query in scene.casefold() or query in MAP_NAMES.get(scene, "").casefold()
+    return (query in scene.casefold() or query in MAP_NAMES.get(scene, "").casefold()
+            or query in DISPLAY_NAMES.get(scene, "").casefold())

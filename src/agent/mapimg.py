@@ -95,7 +95,7 @@ def scene_variants(data_root: Path, scene: str) -> list[Path]:
     return out
 
 
-def ensure_base_cache(data_root: Path, scene: str | None, img_bytes: bytes) -> Path:
+def ensure_base_cache(data_root: Path, scene: str | None, img_bytes: bytes, *, cancel=None) -> Path:
     """缓存底图并返回**实际**文件路径。
 
     ⚠ 伪场景名是几何哈希且只量化到 2 位有效数字, **会撞车**（两张不同的图算出同一个
@@ -117,6 +117,8 @@ def ensure_base_cache(data_root: Path, scene: str | None, img_bytes: bytes) -> P
         try:
             matches = []
             for path, size, modified in snapshot:
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError()
                 if size <= 0:
                     continue
                 candidate_fp = file_fingerprint(path)
@@ -130,6 +132,9 @@ def ensure_base_cache(data_root: Path, scene: str | None, img_bytes: bytes) -> P
             raise
         with CACHE_LOCK:
             if snapshot == library_snapshot(data_root):
+                # 切图可放弃查重，但一旦开始合并就必须完整执行。
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError()
                 return _store_matched_base(data_root, base, img_bytes, fp, matches)
 
 
@@ -222,6 +227,11 @@ def read_meta(data_root: Path, scene: str | None) -> dict:
         return {}
 
 
+def mission_layouts(data_root: Path, scene: str | None) -> list[dict]:
+    from .air_missions import briefings
+    return briefings(read_meta(data_root, scene))
+
+
 def read_meta_checked(data_root: Path, scene: str | None) -> dict:
     """读-改-写专用：文件不存在 ⇒ {}；暂时读不出 ⇒ 抛 MetaUnavailable；
     内容确实损坏 ⇒ 原文件备份到 maps/.corrupt/ 后返回 {}（之后可以安全重建）。
@@ -287,7 +297,7 @@ def _kinds_of(meta: dict) -> list[str]:
 
 
 def map_kinds(data_root: Path, scene: str) -> list[str]:
-    """地图分类；兼容旧累加标签及单值 kind。两用仍可手动设置。"""
+    """兼容旧累加标签及单值 kind，地图库细分见 library_kind。"""
     return _kinds_of(read_meta(data_root, scene))
 
 
@@ -295,6 +305,32 @@ def map_kind(data_root: Path, scene: str) -> str:
     """首选类型(给只关心一个标签的地方用): ground / air / naval / unknown。"""
     ks = map_kinds(data_root, scene)
     return ks[0] if ks else "unknown"
+
+
+def library_kind(meta: dict) -> str:
+    """仅细分地图库。实时底图切换仍使用原有的空中/地面坐标系。"""
+    override = meta.get("library_kind")
+    if override in ("air", "ground_air", "naval_air", "ground", "naval", "unknown"):
+        return override
+    kinds = _kinds_of(meta)
+    if "air" not in kinds:
+        return kinds[0] if kinds else "unknown"
+    level = str(meta.get("public_level") or "").lower()
+    if str(meta.get("public_image") or "").lower().endswith("_tankmap.png"):
+        return "naval" if level.startswith("avn_") else "ground"
+    if level.startswith("avn_") or "naval" in kinds:
+        return "naval_air"
+    if level.startswith("avg_") or "ground" in kinds:
+        return "ground_air"
+    # 部分海战和陆战与独立空战复用同一张大图，依据任务来源归档。
+    for task in meta.get("public_layouts") or ():
+        if isinstance(task, dict):
+            source = str(task.get("source") or "").lower()
+            if "/ships/" in source:
+                return "naval_air"
+            if "/tanks/" in source:
+                return "ground_air"
+    return "air"
 
 
 @synchronized
@@ -320,10 +356,14 @@ def add_map_kind(data_root: Path, scene: str, kind: str) -> list[str]:
 @synchronized
 def set_map_kind(data_root: Path, scene: str, kind: str) -> None:
     """设置地图类型并标记为人工校正，后续自动判定保留该类型。"""
-    kinds = ["ground", "air"] if kind == "both" else [kind] if kind in ("ground", "air", "naval") else []
-    write_meta(data_root, scene, {"kinds": kinds, "manual": True})
+    kinds = {"both": ["ground", "air"], "ground_air": ["air"], "naval_air": ["air"],
+             "ground": ["ground"], "naval": ["naval"], "air": ["air"]}.get(kind, [])
+    if not kinds:
+        kind = "unknown"
+    category = "ground_air" if kind == "both" else kind
+    write_meta(data_root, scene, {"kinds": kinds, "manual": True, "library_kind": category})
     saved = read_meta(data_root, scene)
-    if saved.get("kinds") != kinds or not saved.get("manual"):
+    if saved.get("kinds") != kinds or not saved.get("manual") or saved.get("library_kind") != category:
         raise OSError(tr("地图分类未能保存，请检查数据目录是否可写"))
     log.info("手动设置地图分类：%s → %s", scene, "/".join(kinds) or "未分类")
 
@@ -712,6 +752,7 @@ def _merge_into(data_root: Path, keep: str, sources: list[str]) -> list[str]:
                 kinds = other_kinds
                 manual = True
                 meta["manual"] = True
+                meta["library_kind"] = library_kind(other_meta)
             elif other_meta.get("kind_rule") == KIND_RULE:
                 if meta.get("kind_rule") == KIND_RULE:
                     kinds = {"air"} if "air" in kinds | other_kinds else {"ground"}

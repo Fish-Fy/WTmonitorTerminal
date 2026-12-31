@@ -1,5 +1,6 @@
-"""Windows 热点入站修复：只对系统自带的 netsh.exe 申请管理员权限，不提升主程序。
+"""Windows 手机显示入站放行：只对系统自带的 netsh.exe 申请管理员权限，不提升主程序。
 
+热点修复与普通局域网放行使用独立规则，均由用户手动触发，不自动执行。
 为什么不用 PowerShell：原来是"隐藏窗口的 PowerShell → 再以管理员身份启动隐藏窗口的
 -EncodedCommand PowerShell → 静默添加入站放行规则"，和木马改防火墙的行为几乎一样，
 杀毒软件的行为检测会拦（自动更新已因同类做法被卡巴斯基报 PDM:Trojan）。
@@ -12,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 import subprocess
+import sys
 
 log = logging.getLogger(__name__)
 
@@ -30,8 +32,17 @@ def rule_name(port: int) -> str:
     return f"WT Phone Hotspot TCP {_check_port(port)}"
 
 
+def lan_rule_name(port: int) -> str:
+    return f"WT Phone LAN TCP {_check_port(port)}"
+
+
 def netsh_path() -> Path:
     return Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "netsh.exe"
+
+
+def lan_program() -> str:
+    """当前程序（含源码运行时的 Python）的绝对路径。"""
+    return os.path.abspath(sys.executable)
 
 
 def repair_command(port: int, *, exists: bool = False) -> tuple[str, list[str]]:
@@ -44,20 +55,38 @@ def repair_command(port: int, *, exists: bool = False) -> tuple[str, list[str]]:
     return str(netsh_path()), ["advfirewall", "firewall", "add", "rule", f"name={name}", *settings]
 
 
-def rule_exists(port: int) -> bool:
+def lan_rule_command(port: int, *, exists: bool = False) -> tuple[str, list[str]]:
+    """返回 (netsh 路径, 参数)：仅放行专用网络本地子网到当前程序 TCP 端口。"""
+    name = lan_rule_name(port)
+    settings = ["dir=in", "action=allow", "enable=yes", "profile=private", "protocol=TCP",
+                f"localport={port}", "remoteip=LocalSubnet", f"program={lan_program()}"]
+    if exists:
+        return str(netsh_path()), ["advfirewall", "firewall", "set", "rule", f"name={name}", "new", *settings]
+    return str(netsh_path()), ["advfirewall", "firewall", "add", "rule", f"name={name}", *settings]
+
+
+def _rule_exists(name: str, label: str) -> bool:
     """查询规则不需要管理员权限。查询失败按"不存在"处理（随后新建）。"""
     from ..external_process import system_dll_directory
 
     try:
         with system_dll_directory():
             result = subprocess.run(
-                [str(netsh_path()), "advfirewall", "firewall", "show", "rule", f"name={rule_name(port)}"],
+                [str(netsh_path()), "advfirewall", "firewall", "show", "rule", f"name={name}"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=15)
         return result.returncode == 0
     except (OSError, subprocess.SubprocessError) as error:
-        log.warning("查询热点防火墙规则失败：%s", error)
+        log.warning("查询%s防火墙规则失败：%s", label, error)
         return False
+
+
+def rule_exists(port: int) -> bool:
+    return _rule_exists(rule_name(port), "热点")
+
+
+def lan_rule_exists(port: int) -> bool:
+    return _rule_exists(lan_rule_name(port), "局域网")
 
 
 def run_elevated(program: str, arguments: list[str]) -> int:
@@ -109,16 +138,25 @@ def run_elevated(program: str, arguments: list[str]) -> int:
         kernel32.CloseHandle(info.hProcess)
 
 
-def repair_hotspot_rule(port: int) -> int:
-    """新建或更新热点入站规则。返回 0 成功 / 1223 用户取消 / 其他为失败码。"""
-    exists = rule_exists(port)
-    program, arguments = repair_command(port, exists=exists)
-    log.info("热点防火墙修复：%s规则（端口 %d），等待管理员确认", "更新" if exists else "新建", port)
+def _repair_rule(kind: str, port: int, exists: bool, command) -> int:
+    program, arguments = command(port, exists=exists)
+    log.info("%s防火墙修复：%s规则（端口 %d），等待管理员确认", kind, "更新" if exists else "新建", port)
     code = run_elevated(program, arguments)
     if code == 0:
-        log.info("热点防火墙规则已%s（端口 %d）", "更新" if exists else "添加", port)
+        log.info("%s防火墙规则已%s（端口 %d）", kind, "更新" if exists else "添加", port)
     elif code == ERROR_CANCELLED:
         log.info("用户取消了管理员确认，防火墙未修改")
     else:
-        log.warning("热点防火墙修复失败，netsh 退出码 %d", code)
+        log.warning("%s防火墙修复失败，netsh 退出码 %d", kind, code)
     return code
+
+
+def repair_hotspot_rule(port: int) -> int:
+    """新建或更新热点入站规则。返回 0 成功 / 1223 用户取消 / 其他为失败码。"""
+    return _repair_rule("热点", port, rule_exists(port), repair_command)
+
+
+def repair_lan_rule(port: int) -> int:
+    """新建或更新局域网放行规则，不修改旧热点规则。返回值同 repair_hotspot_rule。"""
+    port = _check_port(port)
+    return _repair_rule("局域网", port, lan_rule_exists(port), lan_rule_command)

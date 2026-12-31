@@ -12,6 +12,38 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def check_public_features(resources, data, report):
+    from importlib.util import find_spec
+    from src.agent import bundled_maps, mapimg, spawn_detection
+    from src.agent.replay_analysis import replay_path, read_map
+    from src.ui.air_target_icons import make_spawn_item
+
+    require(find_spec("src.agent.hud_capture") is None, "公开版包含原始 HUD 采样模块")
+    require(find_spec("src.ui.sortie_briefing") is None, "公开版包含本地音频模块")
+    report["private_modules_excluded"] = True
+    require((resources / bundled_maps.TASK_CROPS_UPDATE).is_file(), "缺少公开任务裁切表")
+    bundled_maps.install_cologne(data, resources)
+    for scene in bundled_maps.COLOGNE_SCENES:
+        folder = data / "maps" / scene
+        require(all((folder / f).is_file() for f in bundled_maps.COLOGNE_FILES), "圣诞科隆补图失败")
+    meta = mapimg.read_meta(data, bundled_maps.COLOGNE_SCENES[0])
+    areas = spawn_detection.layout_areas(meta["public_image"], meta["public_layouts"][0], "realistic")
+    require(len(areas) == 4, "圣诞科隆出生区域表未加载")
+    report["cologne_spawn_areas"] = len(areas)
+    replay = replay_path(data, resources)
+    events, vehicles, _, tasks = read_map(replay, meta["public_level"])
+    require(events and tasks and len(vehicles) == 1231, "内置历史回放未加载")
+    report["bundled_replay"] = True
+    for large in (False, True):
+        paths = []
+        for kind in ("tank", "fighter", "bomber", "ship"):
+            group = make_spawn_item("#174dff", kind="respawn_base_" + kind, large=large)
+            path = group.childItems()[0].path()
+            require(not path.isEmpty() and path not in paths, f"出生点图形缺失或重复：{kind}")
+            paths.append(path)
+    report["distinct_spawn_icons"] = True
+
+
 def run():
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     report = {"ok": False}
@@ -65,6 +97,7 @@ def run():
         app = QApplication([])
         app.setApplicationName("WTMonitorTerminal Self Test")
         with tempfile.TemporaryDirectory(prefix="wt-self-test-", dir=report_path.resolve().parent) as temporary:
+            check_public_features(resources, Path(temporary), report)
             cfg.data_dir = temporary
             cfg.combat_overlay.enabled = False
             cfg.web.host = "127.0.0.1"
@@ -96,16 +129,30 @@ def run():
                         pass
                     report["update_controls"] = True
                 from src.agent.heatmaps import BUNDLED_HEATMAP_PACK
-                if (resources / BUNDLED_HEATMAP_PACK).is_file():
-                    heatmap = window._heatmaps.find("avg_abandoned_factory")
-                    require(heatmap is not None and heatmap.bounds is not None, "内置热力图或实战坐标未加载")
-                    decoded = QImage.fromData(heatmap.read(), "WEBP")
-                    require((decoded.width(), decoded.height()) == heatmap.size, "WebP 热力图未解码")
-                    require((resources / "licenses/WT-Heatmaps.txt").is_file(), "热力图署名缺失")
-                    report["bundled_heatmap"] = True
+                require((resources / BUNDLED_HEATMAP_PACK).is_file(), "缺少热力图包")
+                heatmap = window._heatmaps.find("avg_abandoned_factory")
+                require(heatmap is not None and heatmap.bounds is not None, "内置热力图或实战坐标未加载")
+                decoded = QImage.fromData(heatmap.read(), "WEBP")
+                require((decoded.width(), decoded.height()) == heatmap.size, "WebP 热力图未解码")
+                require((resources / "licenses/WT-Heatmaps.txt").is_file(), "热力图署名缺失")
+                report["bundled_heatmap"] = True
                 require(not hasattr(window, "_sortie_briefing") and not hasattr(window, "_tigris_chime"),
                         "公开版保留了本地载具音频")
                 report["local_vehicle_audio_excluded"] = True
+                # 从用户实际入口验证内置包，避免底层能读而界面仍只找 data。
+                window._show_sidebar("library")
+                library = window.sidebar_pages["library"]
+                library.editor.refresh()
+                library.editor.list.setCurrentRow(0)
+                require(library.editor._current() == "圣诞科隆", "补装地图未进入地图库")
+                library.analysis.click()
+                replay = library.replay
+                require(replay and replay.events and replay.task.count() > 1, "回放分析未加载内置交战")
+                replay.task.setCurrentIndex(1)
+                require(replay.events and replay.total > 0, "单个任务无法读取内置回放")
+                library.analysis.click()
+                window._show_sidebar("panels")
+                report["replay_ui"] = True
                 dialog = QInputDialog.getText
                 QInputDialog.getText = lambda *args, **kwargs: ("示例玩家", True)
                 try:
@@ -160,16 +207,28 @@ def run():
                 window.map_view.set_scheme(window._current)
                 window.persist_schemes()
                 require(window.phone_mirror.start(0), "手机服务无法启动")
-                from src.ui.phone_panel import PhonePanel
-                from src.web.firewall import repair_command
+                from src.ui.phone_panel import PhonePanel, is_hotspot_url, is_lan_url
+                from src.web.firewall import lan_program, lan_rule_command, netsh_path, repair_command
                 phone_panel = PhonePanel(window)
-                require(phone_panel.repair.isEnabled(), "热点修复按钮不可用")
-                program, arguments = repair_command(window.phone_mirror.server.bound_port)
-                require(Path(program).name.lower() == "netsh.exe" and "add" in arguments
-                        and "remoteip=192.168.137.0/24" in arguments, "防火墙修复命令不可用")
-                require(sys.platform != "win32" or Path(program).is_file(), "找不到系统 netsh.exe")
+                url = phone_panel.selected_url()
+                port = window.phone_mirror.server.bound_port
+                if is_hotspot_url(url):
+                    require(phone_panel.repair.isEnabled(), "热点修复按钮不可用")
+                    program, arguments = repair_command(port)
+                    require(Path(program).name.lower() == "netsh.exe" and "add" in arguments
+                            and "remoteip=192.168.137.0/24" in arguments, "防火墙修复命令不可用")
+                elif is_lan_url(url):
+                    require(phone_panel.lan_repair.isEnabled(), "局域网访问按钮不可用")
+                    program, arguments = lan_rule_command(port)
+                    require(Path(program).name.lower() == "netsh.exe" and "add" in arguments
+                            and "profile=private" in arguments and "remoteip=LocalSubnet" in arguments
+                            and f"program={lan_program()}" in arguments, "局域网防火墙命令不可用")
+                else:
+                    require(not phone_panel.repair.isEnabled() and not phone_panel.lan_repair.isEnabled(),
+                            "无有效局域网地址时不应启用防火墙操作")
+                require(sys.platform != "win32" or netsh_path().is_file(), "找不到系统 netsh.exe")
                 phone_panel.deleteLater()
-                report["hotspot_repair_available"] = True
+                report["phone_firewall_available"] = True
                 window.phone_mirror.capture()
                 routes = {}
                 for route in ("/", "/static/app.js", "/static/style.css", "/frame.jpg", "/api/snapshot"):
@@ -202,7 +261,7 @@ def run():
                 window._show_sidebar("panels")
                 picker = window.sidebar_pages["panels"].language_combo
                 picker.setCurrentIndex(picker.findData("en"))
-                report.update(ok=True, window=True, markers=True, routes=routes, isolated_data=True)
+                report.update(window=True, markers=True, routes=routes, isolated_data=True)
             finally:
                 window.close()
                 app.processEvents()
@@ -228,7 +287,7 @@ def run():
             finally:
                 english.close()
                 app.processEvents()
-        report["data_cleanup"] = True
+        report.update(data_cleanup=True, ok=True)
     except Exception as error:
         report.update(ok=False, error=str(error))
     report_path.parent.mkdir(parents=True, exist_ok=True)

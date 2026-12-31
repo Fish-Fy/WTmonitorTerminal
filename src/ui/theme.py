@@ -129,6 +129,7 @@ QTabBar#workspaceTabs::tab:hover {{ color: {TEXT}; }}
 QLabel[workspaceCount="true"] {{ background: transparent; color: {DIM}; font-size: 11px; }}
 QWidget#sidebarContext {{ background: {PANEL}; border: 1px solid {BORDER}; border-radius: 6px; }}
 QWidget#sidebarContext QLabel {{ background: transparent; border: none; }}
+QWidget#sidebarContext QPushButton {{ padding: 4px 5px; }}
 QLabel#mapTitle, QLabel[pageTitle="true"] {{ font-size: 15px; font-weight: bold; }}
 QLabel[muted="true"], QLabel#contextHint {{ color: {DIM}; font-size: 12px; }}
 QLabel#contextBadge {{ color: {DIM}; padding: 2px 0; font-size: 12px; }}
@@ -153,6 +154,10 @@ QComboBox QAbstractItemView {{
     border: 1px solid {BORDER};
     selection-background-color: {RAISED};
     selection-color: {ACCENT};
+}}
+QListView#sidebarActionList::item:selected {{
+    background: {RAISED};
+    color: {ACCENT};
 }}
 QCheckBox {{ spacing: 6px; }}
 QCheckBox::indicator:unchecked, QTreeView::indicator:unchecked,

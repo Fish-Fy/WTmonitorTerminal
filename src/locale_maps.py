@@ -1,6 +1,28 @@
 """English proper names for known War Thunder locations. Map IDs are independent."""
 
+# 历史导入时为避免同名在目录名中附加了关卡代号。界面用模式区分，保留原存档键。
+DISPLAY_NAMES = {
+    "库班（krymsk）": "库班（空战）",
+    "斯大林格勒（stalingrad）": "斯大林格勒（空战）",
+    "柏林（berlin）": "柏林（空战）",
+    "瓜达尔卡纳尔岛（guadalcanal）": "瓜达尔卡纳尔岛（海空）",
+    "突出部（bulge）": "突出部（空战）",
+    "莫兹多克（mozdok）": "莫兹多克（空战）",
+    "许特根森林（hurtgen）": "许特根森林（空战）",
+    "斯大林格勒 • 冬季（冬季）": "斯大林格勒（冬季）",
+    "莫兹多克 • 冬季（冬季）": "莫兹多克（冬季）",
+}
+
 MAP_NAMES = {
+    "突出部（空域缓存）": "Bulge (Airspace cache)",
+    "突出部（冬季空域缓存）": "Winter Bulge (Airspace cache)",
+    "达尔文丘（空域缓存）": "Darwin Hill (Airspace cache)",
+    "焚风山谷（缓存一）": "Volcano Valley (Cache 1)",
+    "焚风山谷（缓存二）": "Volcano Valley (Cache 2)",
+    "幽邃峡谷（缓存版本）": "Mysterious Valley (Cached)",
+    "美国 • 沙漠之城（空域缓存）": "American Desert (Airspace cache)",
+    "2271 号测试基地（空域缓存）": "Test Site-2271 (Airspace cache)",
+    "非洲海湾（海战缓存）": "African Gulf (Naval cache)",
     "2271 号测试基地": "Test Site-2271",
     "2271 号测试基地（空域）": "Test Site-2271 (Airspace)",
     "Darwin Hill": "Darwin Hill",

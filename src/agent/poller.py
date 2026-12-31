@@ -8,6 +8,7 @@ import logging
 import math
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
@@ -44,6 +45,8 @@ _SAME_IMAGE_GRACE_SEC = 3.0
 _SAME_IMAGE_RECHECK_SEC = 5.0
 _MAP_OBJECT_HZ = 8
 _SLOW_MAP_CACHE_MS = 200
+# 刷新轮询线程时也共用一个写入者。后台只持有图像和路径，不持有 Qt 窗口或轮询线程。
+_BASE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wt-map-cache")
 
 _MAP_REASON_OFFLINE = "未连接"
 _MAP_REASON_INVALID = "地图无效"
@@ -155,6 +158,39 @@ def base_img_ok(img) -> bool:
         return False
 
 
+class _BaseJob:
+    """一张待确认的底图。只在轮询线程复核地图后投递结果。"""
+
+    def __init__(self, root, key, data, compare_with, allow_reuse):
+        self.key = key
+        self.data = data
+        self.cancelled = threading.Event()
+        self.future = _BASE_POOL.submit(self._load, root, compare_with, allow_reuse)
+
+    def cancel(self):
+        self.cancelled.set()
+        self.future.cancel()
+
+    def _load(self, root, compare_with, allow_reuse):
+        from PySide6.QtGui import QImage
+        from .map_identity import image_identity, same_map
+        from .mapimg import ensure_base_cache
+
+        img = QImage.fromData(self.data)
+        if not base_img_ok(img):
+            return img, None, False
+        same = compare_with is not None and (
+            self.data == compare_with or same_map(image_identity(compare_with), image_identity(self.data)))
+        if same and not allow_reuse:
+            return img, None, True
+        started = perf_counter()
+        actual = ensure_base_cache(root, self.key[0], self.data, cancel=self.cancelled).parent.name
+        elapsed = (perf_counter() - started) * 1000
+        if elapsed > _SLOW_MAP_CACHE_MS:
+            log.info("后台底图入库耗时 %.0f ms（查重/合并）", elapsed)
+        return img, actual, same
+
+
 def dump_diagnostic(data_root: Path | str, scene: str | None,
                     mission: Any, map_info: Any) -> None:
     """把 /mission.json 与 /map_info.json 原文落一份到 data/diagnostic/, 用于确认真实地图名键名。
@@ -230,10 +266,18 @@ class Poller(QThread):
         self._stop.set()
 
     async def _poll_loop(self) -> None:
-        from PySide6.QtGui import QImage
-        from .map_identity import image_identity, same_map
-        from .mapimg import ensure_base_cache
+        self._base_job: _BaseJob | None = None
+        try:
+            await self._poll()
+        finally:
+            self._discard_base()
 
+    def _discard_base(self):
+        if self._base_job is not None:
+            self._base_job.cancel()
+            self._base_job = None
+
+    async def _poll(self) -> None:
         online = False
         last_scene: str | None = None
         last_map_info: MapInfo | None = None
@@ -343,6 +387,7 @@ class Poller(QThread):
                         offline_at = failed_at
                         log.info("游戏接口无响应，转为离线探测（游戏关闭、回到桌面或接口卡顿）")
                         have_img = False       # 掉线/重开后底图与 gen 都不能信, 下一轮重新取
+                        self._discard_base()
                         map_ready = False
                         map_unready_reason = _MAP_REASON_OFFLINE
                         rejected_base = None
@@ -380,13 +425,15 @@ class Poller(QThread):
                     break
 
                 # /map_info.json 提供底图版本号和几何；两者都能触发换图。
-                if now >= next_map:
+                # 入库完成后提前复核当前版本和几何，不等下一次低频检查，也不用旧帧确认新图。
+                completed = self._base_job is not None and self._base_job.future.done()
+                if now >= next_map or (completed and map_unready_reason != _MAP_REASON_BASE_API_ERROR):
                     next_map = now + period_map
                     map_ready = False
                     rejected_base = None
                     try:
                         # 双图模式下，上一帧末尾复核过的几何可作为下一帧的起点。
-                        raw = (checked_map_raw if checked_map_raw is not None
+                        raw = (checked_map_raw if not completed and checked_map_raw is not None
                                and now - checked_map_at <= period_objs else await client.fetch_map_info())
                         checked_map_raw = None
                         mi_raw = raw if isinstance(raw, dict) else {}
@@ -403,6 +450,8 @@ class Poller(QThread):
                         view = (mi.hud_type, map_geometry(mi))
                         sig_changed = last_sig is not None and (sig != last_sig or view != last_view)
                         map_key = (sig, gen, view)
+                        if self._base_job is not None and self._base_job.key != map_key:
+                            self._discard_base()
                         if scene_ready and pending_map != map_key:
                             pending_map = None
                             recheck_image_at = None
@@ -414,48 +463,38 @@ class Poller(QThread):
                         recheck = scene_ready and recheck_image_at is not None and now >= recheck_image_at
                         if recheck:
                             recheck_image_at = now + _SAME_IMAGE_RECHECK_SEC
-                        if scene_ready and (recheck or map_img_due(last_gen, gen, have_img,
-                                                                  sig_changed=sig_changed)):
+                        if (self._base_job is None and scene_ready and
+                                (recheck or map_img_due(last_gen, gen, have_img, sig_changed))):
                             data = await client.fetch_map_img_bytes(gen)
-                            if data:
-                                img = QImage()
-                                img.loadFromData(data)
-                                if base_img_ok(img):
-                                    same_base = (sig_changed or pending_map is not None) and (
-                                        data == last_image_data or same_map(image_identity(last_image_data),
-                                                                            image_identity(data)))
-                                    if same_base and pending_map is None:
-                                        pending_map = map_key
-                                        same_image_since = now
-                                    reuse_base = (same_base and (sig_changed or not have_img)
-                                                  and now - same_image_since >= _SAME_IMAGE_GRACE_SEC)
-                                    if not same_base or reuse_base:
-                                        # 同一几何可能有多套底图，底图与方案跟随缓存确认的实际目录名。
-                                        cache_started = perf_counter()
-                                        actual = ensure_base_cache(self.data_root, sig, data).parent.name
-                                        cache_ms = (perf_counter() - cache_started) * 1000
-                                        log.info("底图切换：%s（hud=%s, gen=%s）", actual, mi.hud_type, gen)
-                                        if cache_ms > _SLOW_MAP_CACHE_MS:
-                                            # 期间轮询暂停、地图库锁被占用（界面上依赖该锁的操作也会等）
-                                            log.warning("底图入库耗时 %.0f ms（查重/合并），这段时间实时数据暂停更新",
-                                                        cache_ms)
-                                        self.scene_changed.emit(actual)
-                                        self.map_changed.emit(img, actual)
-                                        have_img = True
-                                        last_gen, last_sig, last_image_data = gen, sig, data
-                                        last_view = view
-                                        if reuse_base:
-                                            recheck_image_at = now + _SAME_IMAGE_RECHECK_SEC
-                                        else:
-                                            pending_map = None
-                                            recheck_image_at = None
+                            if data and not self._stop.is_set():
+                                compare = last_image_data if sig_changed or pending_map is not None else None
+                                reuse = (pending_map is not None and (sig_changed or not have_img)
+                                         and now - same_image_since >= _SAME_IMAGE_GRACE_SEC)
+                                self._base_job = _BaseJob(self.data_root, map_key, data, compare, reuse)
+                        if self._base_job is not None and self._base_job.future.done():
+                            job, self._base_job = self._base_job, None
+                            img, actual, same_base = job.future.result()
+                            if self._stop.is_set():
+                                break
+                            if same_base and pending_map is None:
+                                pending_map = map_key
+                                same_image_since = now
+                            if actual is not None:
+                                log.info("底图切换：%s（hud=%s, gen=%s）", actual, mi.hud_type, gen)
+                                self.scene_changed.emit(actual)
+                                self.map_changed.emit(img, actual)
+                                have_img = True
+                                last_gen, last_sig, last_image_data = gen, sig, job.data
+                                last_view = view
+                                if same_base:
+                                    recheck_image_at = now + _SAME_IMAGE_RECHECK_SEC
                                 else:
-                                    rejected_base = (img.width(), img.height())
-                                    log.warning("底图尺寸异常(%sx%s), 丢弃且不缓存",
-                                                img.width(), img.height())
-                                    # 无法载入底图时，地图库只显示网格。
-                                    # 失败只记日志，禁止为了记拒绝原因创建无底图目录。
-                        map_ready = bool(scene_ready and have_img and last_sig == sig
+                                    pending_map = None
+                                    recheck_image_at = None
+                            elif not same_base:
+                                rejected_base = (img.width(), img.height())
+                                log.warning("底图尺寸异常(%sx%s), 丢弃且不缓存", *rejected_base)
+                        map_ready = bool(self._base_job is None and scene_ready and have_img and last_sig == sig
                                          and last_gen == gen and last_view == view)
                         if map_ready:
                             map_unready_reason = ""
@@ -464,7 +503,7 @@ class Poller(QThread):
                         else:
                             map_unready_reason = _MAP_REASON_BASE_NOT_READY
                     except Exception as error:
-                        report_poll_error("/map_info.json + /map.img", error)
+                        report_poll_error("/map_info.json + /map.img + 底图入库", error)
                         map_unready_reason = _MAP_REASON_BASE_API_ERROR
 
                 if mi.valid and vehicle_type:

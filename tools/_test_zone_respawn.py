@@ -33,12 +33,12 @@ def check_tracker() -> None:
     tracker.update([a], 2.0)
     assert tracker.ghosts == [], tracker.ghosts                  # 缺失还不到 1.5 秒
     tracker.update([a], 2.6)
-    assert len(tracker.ghosts) == 1 and abs(tracker.ghosts[0].remaining(2.6) - 238.4) < 1e-9
+    assert len(tracker.ghosts) == 1 and abs(tracker.ghosts[0].remaining(2.6) - 261.4) < 1e-9
     tracker.update([a, ("bombing_point", 0.5005, 0.3)], 3.0)      # 原地刷新（坐标取整误差内）
     assert tracker.ghosts == []
     tracker.update([("pillbox", 0.1, 0.1)], 4.0)                 # 碉堡不参与
     assert zr.countdown_text(239.2) == "4:00" and zr.countdown_text(59.0) == "0:59"
-    assert zr.countdown_text(0) == "待刷新"
+    assert zr.countdown_text(0) == "0:00"
     print("残影判定: OK")
 
 
@@ -84,13 +84,13 @@ def main() -> int:
         assert ghosts() == []
         frame(2.5, [A, C, F1, F2])
         print("B 被炸:", ghosts(), labels())
-        assert ghosts() == [("bombing_point", 0.5, 0.3)] and labels() == ["3:59"], labels()
+        assert ghosts() == [("bombing_point", 0.5, 0.3)] and labels() == ["4:22"], labels()
         clock[0] = 62.0
         view._tick_zone_ghosts()
-        assert labels() == ["2:59"], labels()
+        assert labels() == ["3:22"], labels()
         view.set_map_objects([])                    # 部署界面空帧：残影保留
         app.processEvents()
-        assert ghosts() and labels() == ["2:59"]
+        assert ghosts() and labels() == ["3:22"]
         frame(63.0, [A, C, F1])
         frame(65.0, [A, C, F1])
         assert ghosts() == [("bombing_point", 0.5, 0.3), ("defending_point", 0.55, 0.7)], ghosts()
@@ -100,12 +100,12 @@ def main() -> int:
         assert ghosts() == [("bombing_point", 0.5, 0.3)], ghosts()
         frame(230.0, [A, D, F1, F2])
         frame(232.0, [A, D, F1, F2])                # C 被炸
-        frame(243.0, [A, D, F1, F2])
-        print("243 秒:", labels())
-        assert labels()[0] == "待刷新", labels()
-        frame(250.0, [A, D, E, F1, F2])             # 别处刷新：撤掉已到期的 B
+        frame(266.0, [A, D, F1, F2])
+        print("266 秒:", labels())
+        assert labels()[0] == "+0:02", labels()
+        frame(273.0, [A, D, E, F1, F2])             # 别处刷新：撤掉已到期的 B
         assert ghosts() == [("bombing_point", 0.6, 0.3)], ghosts()
-        frame(600.0, [A, D, E, F1, F2])             # C 在 470 秒到期，再过 2 分钟仍未刷新：撤掉
+        frame(600.0, [A, D, E, F1, F2])             # C 在 493 秒到期，超时仍未刷新：撤掉
         assert ghosts() == [], ghosts()
         frame(601.0, [A, D, E, F1, F2])
         view.clear_objects()

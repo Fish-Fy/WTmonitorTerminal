@@ -43,6 +43,8 @@ class AreaEditor:
         view.viewport().setMouseTracking(True)
         view.setDragMode(QGraphicsView.DragMode.NoDrag)
         view.setFocus(Qt.FocusReason.MouseFocusReason)
+        if mode == "sector":
+            return
         if self.three_points:
             self._hint_next_point()
         else:

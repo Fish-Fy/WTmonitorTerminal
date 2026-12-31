@@ -25,3 +25,4 @@ class DisplaySettings:
     trail_max: int = 1500              # 单条轨迹最大点数
     marker_scale: float = 1.0          # 标点图标缩放
     guard_circle: bool = True          # 警戒圈(以我为中心, 半径=威胁告警的附近判定半径)
+    zone_candidates: bool = False     # 空战任务中尚未激活的候选位置

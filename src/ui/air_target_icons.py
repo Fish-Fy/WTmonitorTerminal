@@ -1,9 +1,28 @@
 """地图目标、载具及方向提示的矢量符号。"""
 from __future__ import annotations
 
+from functools import lru_cache
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QPointF, QRectF
-from PySide6.QtGui import QColor, QFont, QPainterPath, QPen, QBrush, QTransform
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsItemGroup, QGraphicsPathItem, QGraphicsSimpleTextItem
+from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QBrush, QPixmap, QRawFont, QTransform
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsItemGroup, QGraphicsLineItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsSimpleTextItem
+
+
+RUNWAY_HIT_PX = 7.0
+
+
+def make_runway(sx: float, sy: float, ex: float, ey: float, color: QColor) -> QGraphicsLineItem:
+    """按实际跑道两端画纯阵营色实线，地图缩放时保持屏幕线宽。"""
+    runway = QGraphicsLineItem(sx, sy, ex, ey)
+    runway.setData(0, "airfield")
+    runway.setZValue(5.0)
+    pen = QPen(color, 9.0, Qt.SolidLine, Qt.SquareCap)
+    pen.setCosmetic(True)
+    runway.setPen(pen)
+    runway.setAcceptedMouseButtons(Qt.NoButton)
+    return runway
 
 
 def target_kind(obj) -> str | None:
@@ -73,11 +92,108 @@ def make_heading_ring(heading: float) -> QGraphicsItemGroup:
     return group
 
 
-def make_spawn_item(color: str, *, large: bool = False) -> QGraphicsItemGroup:
-    """侧面坦克出生点，炮管朝左；局内 18px，公开任务的基地 36px。"""
+_SPAWNS = Path(__file__).resolve().parents[2] / "assets/spawns"
+# 8111 网页 draw_map_object 的 Icons 字体映射。
+_AIR_GLYPHS = {"respawn_base_fighter": ".", "respawn_base_bomber": ":",
+               "respawn_base_ucav": "."}
+
+
+@lru_cache(maxsize=4)
+def _air_spawn_path(char: str, width: int) -> QPainterPath:
+    if not (_SPAWNS / "icons.ttf").is_file():
+        return QPainterPath()
+    font = QRawFont(str(_SPAWNS / "icons.ttf"), 256)
+    if not font.isValid() or font.familyName() != "indicators":
+        return QPainterPath()
+    path = font.pathForGlyph(font.glyphIndexesForString(char)[0])
+    bounds = path.boundingRect()
+    if bounds.isEmpty():
+        return QPainterPath()
+    path.translate(-bounds.center())
+    scale = width / bounds.width()
+    return QTransform.fromScale(scale, scale).map(path)
+
+
+@lru_cache(maxsize=16)
+def _fleet_spawn(color: str, width: int) -> QPixmap:
+    # 官方 Wiki 的远洋舰队 SVG。保留原轮廓，为描边在四周各留 1px。
+    try:
+        svg = (_SPAWNS / "bluewater.svg").read_bytes()
+    except OSError:
+        return QPixmap()
+    style = f'fill="{QColor(color).name()}" stroke="#101010" stroke-width="{.8 * 18 / width}"'
+    renderer = QSvgRenderer(svg.replace(b'fill="currentColor"', style.encode("ascii")))
+    if not renderer.isValid():
+        return QPixmap()
+    renderer.setViewBox(QRectF(0, 0, 18, 18))
+    pixmap = QPixmap((width + 2) * 3, (width + 2) * 3)
+    pixmap.setDevicePixelRatio(3)
+    pixmap.fill(Qt.transparent)
+    with QPainter(pixmap) as painter:
+        renderer.render(painter, QRectF(1, 1, width, width))
+    return pixmap
+
+
+@lru_cache(maxsize=8)
+def _vector_spawn(kind: str, width: int) -> QPainterPath:
+    """无需外部字体的出生点，机头朝上，与地图旋转方向一致。"""
+    path = QPainterPath()
+    if kind in _AIR_GLYPHS:
+        if kind == "respawn_base_bomber":
+            # 平直主翼、四个发动机和宽尾翼。
+            half = [(0,-10),(1.5,-8),(1.7,-4),(3,-4),(3,-6),(4.5,-6),(4.5,-4),
+                    (6,-3.5),(6,-5),(7.5,-5),(7.5,-3),(10,-2.5),(10,0),
+                    (1.6,0),(1,6),(4.5,7),(4.5,9),(1,8.5),(0,10)]
+        else:
+            half = [(0,-10),(1.3,-6),(1.6,-2),(10,3.5),(10,5),(1.4,3),
+                    (1,6),(4,8),(4,9.5),(0,8.5)]
+        path.moveTo(*half[0])
+        for x, y in half[1:]:
+            path.lineTo(x, y)
+        for x, y in reversed(half[1:-1]):
+            path.lineTo(-x, y)
+        path.closeSubpath()
+    else:
+        path.setFillRule(Qt.WindingFill)
+        path.addEllipse(QPointF(0, -7), 3, 3)
+        path.addRect(-1.2, -4.5, 2.4, 13)
+        path.addRect(-5, -3, 10, 2)
+        path.moveTo(-10, 0)
+        path.lineTo(-4, 2)
+        path.lineTo(-6, 3)
+        path.quadTo(0, 10, 6, 3)
+        path.lineTo(4, 2)
+        path.lineTo(10, 0)
+        path.quadTo(9, 7, 0, 10)
+        path.quadTo(-9, 7, -10, 0)
+        path.closeSubpath()
+        path = path.simplified()
+        path.addEllipse(QPointF(0, -7), 1.1, 1.1)
+    return QTransform.fromScale(width / 20, width / 20).map(path)
+
+
+def make_spawn_item(color: str, *, kind: str = "respawn_base_tank", large: bool = False) -> QGraphicsItemGroup:
+    """出生点剪影，局内 18px，公开任务的基地 36px。"""
     group = QGraphicsItemGroup()
     group.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
     group.setData(0, "spawn")
+    width = 36 if large else 18
+    if kind in _AIR_GLYPHS:
+        path = _air_spawn_path(_AIR_GLYPHS[kind], width)
+        if path.isEmpty():
+            path = _vector_spawn(kind, width)
+        _path_item(group, path, fill=color, stroke="#101010", width=.9)
+        return group
+    elif kind in ("respawn_base_ship", "respawn_base_boat"):
+        pixmap = _fleet_spawn(color, width)
+        if not pixmap.isNull():
+            item = QGraphicsPixmapItem(pixmap)
+            item.setOffset(-width / 2 - 1, -width / 2 - 1)
+            item.setTransformationMode(Qt.SmoothTransformation)
+            group.addToGroup(item)
+        else:
+            _path_item(group, _vector_spawn(kind, width), fill=color, stroke="#101010", width=.9)
+        return group
     points = [(-22, -7), (-5, -7), (-3, -9), (3, -9), (3, -10),
               (7, -10), (7, -8), (11, -7), (12, -2), (20, -2),
               (22, 3), (18, 8), (-12, 8), (-18, 4), (-18, -1),
@@ -87,7 +203,7 @@ def make_spawn_item(color: str, *, large: bool = False) -> QGraphicsItemGroup:
     for point in points[1:]:
         silhouette.lineTo(*point)
     silhouette.closeSubpath()
-    scale = (36 if large else 18) / 44
+    scale = width / 44
     silhouette = QTransform.fromScale(scale, scale).map(silhouette)
     _path_item(group, silhouette, fill=color, stroke="#101010", width=.9)
     return group
@@ -177,6 +293,22 @@ def make_target_item(kind: str, color: str) -> QGraphicsItemGroup:
     return group
 
 
+def make_zone_candidate(enemy: bool) -> QGraphicsItemGroup:
+    """比实时战区小的空心菱形，四角留空，中心不遮挡地图。"""
+    group = QGraphicsItemGroup()
+    group.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+    group.setAcceptedMouseButtons(Qt.NoButton)
+    group.setData(0, "zone_candidate")
+    path = QPainterPath()
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            path.moveTo(1.2 * sx, 6.3 * sy)
+            path.lineTo(6.3 * sx, 1.2 * sy)
+    _path_item(group, path, stroke="#ac111820", width=3.1)
+    _path_item(group, path, stroke="#ff9380" if enemy else "#86c5ff", width=1.6)
+    return group
+
+
 def make_zone_ghost(color: str) -> tuple[QGraphicsItemGroup, QGraphicsSimpleTextItem]:
     """被摧毁战区的残影：虚线圆环 + 斜线，下方挂刷新倒计时。屏幕大小固定。"""
     group = QGraphicsItemGroup()
@@ -196,16 +328,27 @@ def make_zone_ghost(color: str) -> tuple[QGraphicsItemGroup, QGraphicsSimpleText
         item.setPen(pen)
     label = QGraphicsSimpleTextItem()
     font = QFont()
-    font.setPointSizeF(8.5)
+    font.setPixelSize(12)
     font.setBold(True)
     label.setFont(font)
-    label.setBrush(QBrush(QColor("#f2f2f2")))
-    label.setPen(QPen(QColor("#101010"), 0.7))
+    label.setBrush(QBrush(QColor("#ffffff")))
+    backdrop = QGraphicsPathItem(label)
+    backdrop.setFlag(QGraphicsItem.ItemStacksBehindParent, True)
+    backdrop.setAcceptedMouseButtons(Qt.NoButton)
+    backdrop.setPen(QPen(Qt.NoPen))
+    backdrop.setBrush(QBrush(QColor("#dc10161b")))
     group.addToGroup(label)
     return group, label
 
 
 def place_ghost_label(label: QGraphicsSimpleTextItem, text: str) -> None:
+    if label.text() == text:
+        return
     label.setText(text)
     rect = label.boundingRect()
-    label.setPos(-rect.width() / 2, 12)
+    background = QPainterPath()
+    background.addRoundedRect(rect.adjusted(-3, -1, 3, 1), 3, 3)
+    for child in label.childItems():
+        if isinstance(child, QGraphicsPathItem):
+            child.setPath(background)
+    label.setPos(-rect.width() / 2, 14)

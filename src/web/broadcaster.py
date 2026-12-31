@@ -27,6 +27,9 @@ class LiveBus:
         self._last_obj_push = 0.0
         self._lock = threading.Lock()
         self._subs: list[queue.Queue] = []
+        self._map_subs: set[queue.Queue] = set()
+        self._lite_subs: set[queue.Queue] = set()
+        self._overviews: dict[int, bytes] = {}
         self._map_png: bytes | None = None
         self._frame: bytes | None = None
         self._snap: dict[str, Any] = {
@@ -39,24 +42,66 @@ class LiveBus:
             "combat": [],                              # [{"text","mine"}, ...] 新→旧
             "at": 0.0,
             "frame_rev": 0, "frame_width": 0, "frame_height": 0,
+            "mirror_rev": 0, "overview_rev": 0, "player": None, "battle_rev": 0,
             "stale": True, "message": "等待游戏地图", "planning": False,
             "banner_at": 0.0,
         }
 
     # ------------------------------------------------------------------ 订阅
-    def subscribe(self) -> queue.Queue:
+    def subscribe(self, *, overview=False, lite=False) -> queue.Queue:
         """SSE 工作线程注册一个事件队列; 返回的队列收到 dict(kind=..., ...)。"""
         q: queue.Queue = queue.Queue(maxsize=8)
         with self._lock:
             if len(self._subs) >= 16:
                 raise OverflowError("手机连接数已达上限")
             self._subs.append(q)
+            if overview:
+                self._map_subs.add(q)
+            if lite:
+                self._lite_subs.add(q)
         return q
 
     def unsubscribe(self, q: queue.Queue) -> None:
         with self._lock:
             if q in self._subs:
                 self._subs.remove(q)
+            self._map_subs.discard(q)
+            self._lite_subs.discard(q)
+
+    def lite_stream(self, *, overview: bool) -> bool:
+        """每种画面只编码一次，同一画面的所有观看者都选流畅才降低分辨率。"""
+        with self._lock:
+            viewers = self._map_subs if overview else set(self._subs) - self._map_subs
+            return bool(viewers) and viewers <= self._lite_subs
+
+    def viewer_count(self) -> int:
+        with self._lock:
+            return len(self._subs)
+
+    def needs_overview(self) -> bool:
+        with self._lock:
+            return bool(self._map_subs)
+
+    def frame_demand(self) -> tuple[bool, bool, int]:
+        """在同一把锁下读取镜像、全图需求和对局编号。"""
+        with self._lock:
+            return len(self._subs) > len(self._map_subs), bool(self._map_subs), self._snap["battle_rev"]
+
+    def _clear_images(self) -> None:
+        self._overviews.clear()
+        self._frame = None
+        self._snap.update(mirror_rev=0, overview_rev=0, player=None, stale=True,
+                          frame_width=0, frame_height=0)
+
+    def release_idle_frames(self) -> None:
+        with self._lock:
+            if not self._subs and (self._frame is not None or self._overviews):
+                self._clear_images()
+
+    def overview(self, revision: int) -> bytes | None:
+        # 坐标和画面必须同帧。慢客户端错过这帧时跳到新帧，不能混用新图旧坐标。
+        with self._lock:
+            return self._overviews.get(revision)
 
     def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         msg = {"kind": kind, **payload}
@@ -85,17 +130,31 @@ class LiveBus:
         with self._lock:
             return self._frame
 
-    def publish_frame(self, jpeg: bytes, *, scene, online: bool, stale: bool,
+    def publish_frame(self, jpeg: bytes | None, *, scene, online: bool, stale: bool,
                       message: str, planning: bool, width: int, height: int,
                       has_map: bool, roster: dict, roster_options: dict | None = None,
-                      scene_label: str | None = None) -> None:
+                      scene_label: str | None = None, overview: bytes | None = None,
+                      player: tuple[float, float] | None = None) -> None:
         """直接镜像 Qt 绘制结果，标点、轨迹、缓存提示与桌面一致。"""
         with self._lock:
-            self._frame = jpeg
+            revision = self._snap["frame_rev"] + 1
+            # 帧号继续充当心跳。图像完全相同时沿用资源编号，避免静止地图反复下载。
+            if jpeg != self._frame:
+                self._snap["mirror_rev"] = revision if jpeg else 0
+                self._frame = jpeg
+            if not overview or scene != self._snap["scene"]:
+                self._overviews.clear()
+                self._snap["overview_rev"] = 0
+            if overview and overview != self._overviews.get(self._snap["overview_rev"]):
+                self._overviews[revision] = overview
+                self._snap["overview_rev"] = revision
+                if len(self._overviews) > 6:
+                    del self._overviews[next(iter(self._overviews))]
+            self._snap["player"] = player if overview else None
             self._snap.update(scene=scene, scene_label=scene_label, online=bool(online), stale=bool(stale),
                               message=message, planning=bool(planning), has_map=bool(has_map),
                               frame_width=width, frame_height=height, roster=copy.deepcopy(roster),
-                              at=self._clock(), frame_rev=self._snap["frame_rev"] + 1)
+                              at=self._clock(), frame_rev=revision)
             if roster_options is not None:
                 self._snap["roster_options"] = copy.deepcopy(roster_options)
             snapshot = copy.deepcopy(self._snap)
@@ -164,6 +223,8 @@ class LiveBus:
     def reset_battle(self, reason: str = "") -> None:
         """随 _fresh_roster/_on_new_battle 清空: 镜像端看到的也必须从零开始(识别不跨局)。"""
         with self._lock:
+            self._clear_images()
+            self._snap["battle_rev"] += 1
             self._snap["objects"] = []
             self._snap["roster"] = {"me": [], "friend": [], "enemy": [], "unknown": []}
             self._snap["banner"] = ""

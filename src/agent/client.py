@@ -35,6 +35,14 @@ _BLK_CANDIDATES = [
 _PORT_RE = re.compile(r"internetServer\s*\{[^}]*?port\s*:\s*int\s*=\s*(\d+)", re.S)
 
 
+def local_replays(cfg_blk_path: str = "") -> Path | None:
+    for p in ([cfg_blk_path] if cfg_blk_path else []) + _BLK_CANDIDATES:
+        folder = Path(p).parent / "Replays"
+        if folder.is_dir():
+            return folder
+    return None
+
+
 def detect_port(cfg_blk_path: str = "", fallback: int = 8111) -> int:
     """从 config.blk 尝试探测 internetServer 端口; 失败回退 fallback。"""
     candidates: list[str] = []

@@ -14,29 +14,32 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, Signal, QSignalBlocker, QEvent
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMessageBox, QPushButton, QVBoxLayout, QWidget, QMenu, QStyledItemDelegate, QStyleOptionViewItem, QStyle,
+    QComboBox, QDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMessageBox, QPushButton, QVBoxLayout, QWidget, QStyledItemDelegate, QStyleOptionViewItem, QStyle, QCheckBox,
 )
 
-from ..i18n import map_name, matches_map, tr
-from ..agent import mapimg
+from ..i18n import language, map_name, matches_map, tr
+from ..agent import air_missions, mapimg
 from ..agent.task_layout import layout_modes
 from ..store import markers as markers_store
 from .collapsible import CollapsibleBox
 from .heatmap_panel import HeatmapPanel
+from .sidebar_actions import ACTION_GAP, ACTION_INSET, ActionCombo, CenteredCombo, add_action
 from .task_filter import mission_name, task_mode_combo
 
 CANVAS_PX = 2048          # 网格画布尺寸(与真底图同量级, 归一化坐标才对得上)
 GRID_PX = 128             # 一格 128px = 图幅的 1/16
 THUMB_PX = 132            # 缩略图边长(对话框与右侧面板共用)
 _LAYOUT_INDEX = Qt.ItemDataRole.UserRole + 1
+_AIR_TASKS = Qt.ItemDataRole.UserRole + 2
 
-# 筛选档位: key -> 显示名。"ground" 含**未分类**(历史缓存还没判过类型, 不能让它消失)
+# 筛选和手动分类共用同一组名称。
 FILTERS: tuple[tuple[str, str], ...] = (
     ("ground", "陆战"),
-    ("both", "陆战+空战"),
+    ("ground_air", "陆战空域"),
     ("air", "空战"),
     ("naval", "海战"),
+    ("naval_air", "海战空域"),
     ("unknown", "未分类（还没判过）"),
     ("all", "全部"),
 )
@@ -141,38 +144,40 @@ def _icon_list(parent: QWidget) -> QListWidget:
     return w
 
 
-def _kind_label(ks: list[str]) -> str:
-    """返回地图类型标签。同一张图可支持多种类型。"""
-    if not ks:
-        return tr("未分类")
-    labels = {"ground": tr("陆战"), "air": tr("空战"), "naval": tr("海战")}
-    return "+".join(label for key, label in labels.items() if key in ks) or tr("未分类")
+def _kind_label(kind: str) -> str:
+    return tr(dict(FILTERS)[kind]) if kind != "unknown" else tr("未分类")
 
 
 def maps_for_filter(data_root: Path, kind: str = "ground",
                     skip_dups: bool = False) -> list[tuple[str, Path | None]]:
-    """按筛选档位取地图列表。
-
-    * ground 档 = 带 ground 标签的图 **加未分类**(历史缓存不能凭空消失);
-    陆战、空战和陆空通用按标签组合分别归类。
-
-    默认列出重复底图；地图库通过「合并重复地图」显式执行去重。
-    """
+    """复用陆海空域的独立飞机任务也能从空战入口打开，不复制底图。"""
     allm = mapimg.list_maps(data_root, kind=None, skip_dups=skip_dups)
     if kind == "all":
         return allm
-    # 按标签组合归档，每张图只属于一个分类。
-    #   陆战 = 只有 ground；陆战+空战 = 两者都有；空战 = 只有 air；未分类 = 都没有。
-    if kind == "air":
-        return [x for x in allm if set(mapimg.map_kinds(data_root, x[0])) == {"air"}]
-    if kind == "naval":
-        return [x for x in allm if "naval" in mapimg.map_kinds(data_root, x[0])]
-    if kind == "both":
-        return [x for x in allm
-                if set(mapimg.map_kinds(data_root, x[0])) == {"ground", "air"}]
-    if kind == "unknown":
-        return [x for x in allm if not mapimg.map_kinds(data_root, x[0])]
-    return [x for x in allm if set(mapimg.map_kinds(data_root, x[0])) == {"ground"}]
+    def matches(scene):
+        meta = mapimg.read_meta(data_root, scene)
+        category = mapimg.library_kind(meta)
+        if category == kind:
+            return True
+        return (kind == "air" and category in ("ground_air", "naval_air")
+                and any("/planes/" in t.get("source", "") for t in air_missions.briefings(meta)))
+    return [x for x in allm if matches(x[0])]
+
+
+def _air_task(task):
+    mode = air_missions.mission_mode(task.get("source"))
+    if mode:
+        return mode, task.get("br_limits")
+    return None
+
+
+def _eligible(info, mode, bounds, only_known):
+    task_mode, limits = info
+    if mode != "all" and mode != task_mode:
+        return False
+    if limits is None:
+        return not only_known
+    return bounds is None or air_missions.overlaps(limits, bounds)
 
 
 def fill_map_items(lst: QListWidget, data_root: Path, kind: str = "ground",
@@ -187,15 +192,32 @@ def fill_map_items(lst: QListWidget, data_root: Path, kind: str = "ground",
     delegate.icons.clear()
     for scene, base in maps_for_filter(data_root, kind, skip_dups):
         n = len(markers_store.load_schemes(data_root, scene))
-        kind_txt = _kind_label(mapimg.map_kinds(data_root, scene))
+        meta = mapimg.read_meta(data_root, scene)
+        category = mapimg.library_kind(meta)
+        kind_txt = _kind_label(category)
         src = tr("底图") if base else tr("无底图·网格")
-        rej = mapimg.read_meta(data_root, scene).get("base_rejected")
+        modes, tasks = [], []
+        if category == "air" or kind == "air":
+            tasks = [info for task in air_missions.briefings(meta) if (info := _air_task(task))]
+            modes = sorted({mode for mode, _ in tasks})
+            if len(modes) == 1:
+                src = tr(air_missions.MODE_LABELS[modes[0]])
+            elif not modes:
+                src = tr("仅底图")
+            else:
+                src = tr("多模式")
+        rej = meta.get("base_rejected")
         label = map_name(scene)
-        it = QListWidgetItem(tr('{0}\n{1} · {2} · {3} 方案', label, kind_txt, src, n))
+        caption = (tr("{0}\n{1} · {2} 方案", label, src, n) if kind == "air"
+                   else tr('{0}\n{1} · {2} · {3} 方案', label, kind_txt, src, n))
+        it = QListWidgetItem(caption)
         it.setSizeHint(lst.gridSize())
         it.setData(Qt.ItemDataRole.UserRole, scene)
+        it.setData(_AIR_TASKS, tasks)
         tip = tr('{0}（{1}，{2}，{3} 个方案）\n双击打开地图',
                  label, kind_txt, src, n)
+        if modes:
+            tip += "\n" + " / ".join(tr(air_missions.MODE_LABELS[m]) for m in modes)
         if rej:
             tip += tr('\n⚠ 这张图的底图被拒过（尺寸 {0}），所以只有网格画布', rej)
         it.setToolTip(tip)
@@ -203,40 +225,46 @@ def fill_map_items(lst: QListWidget, data_root: Path, kind: str = "ground",
 
 
 class _KindFilterMixin:
-    """给"缩略图列表"加一个类型筛选下拉(默认陆战+未分类)。"""
+    """给缩略图列表加一个类型筛选下拉，默认陆战。"""
 
-    def _build_filter_row(self, layout: QHBoxLayout, data_root: Path) -> QComboBox:
-        combo = QComboBox()
+    def _build_filter_row(self, layout: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        row.addWidget(QLabel(tr("类型:")))
+        combo = CenteredCombo()
         for key, label in FILTERS:
-            combo.addItem(tr(label), key)
+            combo.addItem(tr("未分类") if key == "unknown" else tr(label), key)
         combo.setToolTip(tr("只看你关心的类型（空战图不再混进来）"))
-        combo.setCurrentIndex(0)
         combo.currentIndexChanged.connect(lambda _i: self.refresh())
-        layout.addWidget(QLabel(tr("类型:")))
-        layout.addWidget(combo, 1)
-        return combo
+        self.kind_combo = combo
+        row.addWidget(combo)
 
-    def _current_kind(self) -> str:
-        combo = getattr(self, "kind_combo", None)
-        return str(combo.currentData() or "ground") if combo is not None else "ground"
-
-    def _build_search(self, layout: QVBoxLayout) -> QLineEdit:
         edit = QLineEdit()
         edit.setPlaceholderText(tr("按地图名字搜索…"))
         edit.setClearButtonEnabled(True)
         edit.setToolTip(tr("输入部分地图名即可搜索，不区分大小写；在当前类型内查找，跨类型请选「全部」"))
         edit.textChanged.connect(self._apply_search)
-        layout.addWidget(edit)
-        return edit
+        self.search_edit = edit
+        row.addWidget(edit, 1)
+        layout.addLayout(row)
+
+    def _current_kind(self) -> str:
+        combo = getattr(self, "kind_combo", None)
+        return str(combo.currentData() or "ground") if combo is not None else "ground"
 
     def _apply_search(self, *_args) -> None:
         # 只隐藏条目，输入时不重新读取磁盘或生成缩略图。
         query = self.search_edit.text().strip().casefold()
+        air = self._current_kind() == "air" and hasattr(self, "br_combo")
+        mode = self.task_mode.currentData() if air else "all"
+        bounds = self._br_bounds() if air else None
+        known = air and self.known_br.isChecked()
         first = None
         for i in range(self.list.count()):
             item = self.list.item(i)
             scene = str(item.data(Qt.ItemDataRole.UserRole) or "")
             visible = matches_map(scene, query)
+            if visible and (mode != "all" or bounds or known):
+                visible = any(_eligible(t, mode, bounds, known) for t in item.data(_AIR_TASKS) or ())
             item.setHidden(not visible)
             if visible and first is None:
                 first = item
@@ -261,10 +289,7 @@ class MapPickerPanel(QWidget, _KindFilterMixin):
         self.data_root = data_root
         v = QVBoxLayout(self)
         v.setContentsMargins(4, 2, 4, 4)
-        row = QHBoxLayout()
-        self.kind_combo = self._build_filter_row(row, data_root)
-        v.addLayout(row)
-        self.search_edit = self._build_search(v)
+        self._build_filter_row(v)
         self.list = _icon_list(self)
         self.list.itemClicked.connect(self._clicked)
         v.addWidget(self.list, 1)
@@ -300,12 +325,16 @@ class MapLibrarySidebar(QWidget):
         super().__init__()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
         self.editor = MapLibraryDialog(win, self, embedded=True)
         self.analysis = QPushButton(tr("回放分析"))
         self.analysis.setCheckable(True)
         self.analysis.toggled.connect(self._switch_analysis)
         self.replay = None
-        layout.addWidget(self.analysis)
+        replay_row = QHBoxLayout()
+        replay_row.setContentsMargins(ACTION_INSET, 0, ACTION_INSET, 0)
+        replay_row.addWidget(self.analysis)
+        layout.addLayout(replay_row)
         layout.addWidget(self.editor, 1)
 
     def _switch_analysis(self, enabled):
@@ -319,6 +348,7 @@ class MapLibrarySidebar(QWidget):
         self.analysis.setText(tr("返回地图浏览") if enabled else tr("回放分析"))
         if enabled:
             self.replay.enter()
+            win.sidebar_scrolls["library"].verticalScrollBar().setValue(0)
         elif self.replay:
             self.replay.leave()
 
@@ -343,11 +373,22 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
         self.resize(700, 600)
 
         v = QVBoxLayout(self)
-        v.setContentsMargins(8, 6, 8, 6)
-        row = QHBoxLayout()
-        self.kind_combo = self._build_filter_row(row, win.data_root)
-        v.addLayout(row)
-        self.search_edit = self._build_search(v)
+        v.setContentsMargins(ACTION_INSET, 6, ACTION_INSET, 6)
+        self._build_filter_row(v)
+        self.br_row = QWidget()
+        br_line = QHBoxLayout(self.br_row)
+        br_line.setContentsMargins(0, 0, 0, 0)
+        self.br_combo = CenteredCombo()
+        self.br_combo.addItem(tr("全部权重"), -1)
+        for index, bounds in enumerate(air_missions.BR_BANDS):
+            self.br_combo.addItem(tr("权重 {0}", air_missions.br_text(bounds)), index)
+        self.known_br = QCheckBox(tr("仅已知范围"))
+        self.br_row.setToolTip(tr("匹配范围参考 2023 年官方公告，未收录的任务默认保留。预览按任务文件切换位置。"))
+        br_line.addWidget(self.br_combo, 1)
+        br_line.addWidget(self.known_br)
+        self.br_combo.currentIndexChanged.connect(self._filter_layouts)
+        self.known_br.toggled.connect(self._filter_layouts)
+        v.addWidget(self.br_row)
         self.list = _icon_list(self)
         self.list.itemDoubleClicked.connect(lambda _i: self._load())
         if embedded:
@@ -363,16 +404,58 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
         self.show_all_button.clicked.connect(self._show_all)
         v.addWidget(self.show_all_button)
 
-        self.task_mode = task_mode_combo()
+        actions = QHBoxLayout()
+        actions.setSpacing(ACTION_GAP)
+        self.task_mode = task_mode_combo(CenteredCombo)
+        self.task_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        if language() == "en":
+            for i in range(self.task_mode.count()):
+                name = self.task_mode.itemText(i)
+                self.task_mode.setItemData(i, name, Qt.ItemDataRole.ToolTipRole)
+                self.task_mode.setItemText(i, name.partition(" (")[0])
         self.task_mode.currentIndexChanged.connect(self._filter_layouts)
-        v.addWidget(self.task_mode)
-        self.layout_combo = QComboBox()
+        add_action(actions, self.task_mode)
+        self.rename_button = QPushButton(tr("重命名…"))
+        self.rename_button.clicked.connect(self._rename)
+        self.rename_button.setAutoDefault(False)
+        self.rename_button.setProperty("schemeAction", True)
+        add_action(actions, self.rename_button)
+        self.manage_button = ActionCombo(tr("地图库管理"))
+        add_action(actions, self.manage_button)
+        v.addLayout(actions)
+        menu = self.manage_button.menu()
+        self.open_action = menu.addAction(tr("打开地图"), self._load) if embedded else None
+        self.classify_menu = menu.addMenu(tr("修改分类"))
+        self.classify_menu.menuAction().setIconText(tr("分类"))
+        self.kind_actions = {}
+        for key, label in FILTERS:
+            if key == "all":
+                continue
+            action = self.classify_menu.addAction(tr(label))
+            if language() == "en":
+                action.setIconText(tr(label).removesuffix(" Battles"))
+            elif key == "unknown":
+                action.setIconText(tr("未分类"))
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked=False, kind=key: self._mark(kind))
+            self.kind_actions[key] = action
+        self.delete_action = menu.addAction(tr("删除所选地图…"), self._delete_map)
+        self.delete_action.setIconText(tr("删除地图…"))
+        clean = menu.addAction(tr("立即整理地图库"), self._merge_dups)
+        clean.setIconText(tr("整理地图库"))
+        bulk = menu.addAction(tr("全部未分类地图设为陆战"), self._mark_all_ground)
+        bulk.setIconText(tr("未分类转陆战"))
+
+        self.layout_combo = CenteredCombo()
         self.layout_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.layout_combo.setToolTip(tr("切换任务即载入对应的战区和出生点。蓝色为一方，红色为另一方。"))
         self.layout_combo.activated.connect(self._select_layout)
         v.addWidget(self.layout_combo)
-
-        row2 = QHBoxLayout()
+        self.zone_combo = CenteredCombo()
+        self.zone_combo.setToolTip(tr("按任务文件分档预览候选位置，不代表本局已经刷新。"))
+        self.zone_combo.activated.connect(self._select_layout)
+        self.layout_combo.currentIndexChanged.connect(self._populate_variants)
+        v.addWidget(self.zone_combo)
         if embedded:
             self.heatmap_box = CollapsibleBox(tr("热力图叠加"), collapsed=True)
             self.heatmap_panel = HeatmapPanel(win, library=True, preview=self._preview_heatmap)
@@ -383,30 +466,7 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
             self.load_button = QPushButton(tr("打开地图"))
             self.load_button.setProperty("primary", True)
             self.load_button.clicked.connect(self._load)
-            row2.addWidget(self.load_button, 1)
-        self.rename_button = QPushButton(tr("重命名…"))
-        self.rename_button.clicked.connect(self._rename)
-        row2.addWidget(self.rename_button, 1)
-        v.addLayout(row2)
-        manage = QPushButton(tr("地图库管理"))
-        menu = QMenu(manage)
-        self.open_action = menu.addAction(tr("打开地图"), self._load) if embedded else None
-        self.classify_menu = menu.addMenu(tr("修改分类"))
-        self.kind_actions = {}
-        for key, label in FILTERS:
-            if key == "all":
-                continue
-            action = self.classify_menu.addAction(tr(label))
-            action.setCheckable(True)
-            action.triggered.connect(lambda _checked=False, kind=key: self._mark(kind))
-            self.kind_actions[key] = action
-        self.delete_action = menu.addAction(tr("删除所选地图…"), self._delete_map)
-        menu.addSeparator()
-        menu.addAction(tr("立即整理地图库"), self._merge_dups)
-        menu.addAction(tr("全部未分类地图设为陆战"), self._mark_all_ground)
-        manage.setMenu(menu)
-        v.addWidget(manage)
-        if not embedded:
+            v.addWidget(self.load_button)
             close = QPushButton(tr("关闭"))
             close.clicked.connect(self.reject)
             v.addWidget(close)
@@ -446,8 +506,12 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
         return super().eventFilter(watched, event)
 
     def _show_all(self):
-        with QSignalBlocker(self.search_edit), QSignalBlocker(self.kind_combo):
+        with QSignalBlocker(self.br_combo), QSignalBlocker(self.known_br):
+            self.br_combo.setCurrentIndex(0)
+            self.known_br.setChecked(False)
+        with QSignalBlocker(self.search_edit), QSignalBlocker(self.kind_combo), QSignalBlocker(self.task_mode):
             self.search_edit.clear()
+            self.task_mode.setCurrentIndex(self.task_mode.findData("all"))
             self.kind_combo.setCurrentIndex(self.kind_combo.findData("all"))
         self._reload()
 
@@ -476,14 +540,13 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
         scene = self._current()
         previous_id = self.layout_combo.currentData() if scene == getattr(self, "_layout_scene", None) else None
         self._layout_scene = scene
-        self._layouts = mapimg.read_meta(self.win.data_root, scene).get("public_layouts", []) if scene else []
+        self._layouts = mapimg.mission_layouts(self.win.data_root, scene) if scene else []
         self._populate_layouts(previous_id)
         opener = self.open_action if self.embedded else self.load_button
         for control in (opener, self.rename_button, self.classify_menu):
             control.setEnabled(scene is not None)
         self.delete_action.setEnabled(scene is not None)
-        kinds = set(mapimg.map_kinds(self.win.data_root, scene)) if scene else set()
-        kind = "both" if kinds == {"ground", "air"} else next(iter(kinds), "unknown")
+        kind = mapimg.library_kind(mapimg.read_meta(self.win.data_root, scene)) if scene else "unknown"
         for key, action in self.kind_actions.items():
             action.setChecked(scene is not None and key == kind)
         count = sum(not self.list.item(i).isHidden() for i in range(self.list.count()))
@@ -494,31 +557,90 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
         self.show_all_button.setVisible(count == 0 and
                                         (bool(self.search_edit.text()) or self._current_kind() != "all"))
 
+    def _br_bounds(self):
+        idx = self.br_combo.currentData()
+        if self._current_kind() == "air" and idx is not None and idx >= 0:
+            return air_missions.BR_BANDS[idx]
+        return None
+
     def _populate_layouts(self, previous_id) -> None:
         mode = self.task_mode.currentData()
+        air = self._current_kind() == "air"
+        self.br_row.setVisible(air)
+        self.task_mode.setItemText(self.task_mode.findData("other"), tr("特殊任务" if air else "其他"))
         with QSignalBlocker(self.layout_combo):
             self.layout_combo.clear()
             self.layout_combo.setPlaceholderText(tr("此模式没有任务"))
             for index, layout in enumerate(self._layouts):
-                if mode != "all" and mode not in layout_modes(layout):
+                if air:
+                    info = _air_task(layout)
+                    if not info or not _eligible(info, mode, self._br_bounds(), self.known_br.isChecked()):
+                        continue
+                elif mode != "all" and mode not in layout_modes(layout):
                     continue
                 row = self.layout_combo.count()
                 label = mission_name(layout["name"])
+                if air and layout.get("br_limits"):
+                    label += " · BR " + air_missions.br_text(layout["br_limits"])
+                elif air and self._br_bounds():
+                    label += " · " + tr("匹配范围未知")
                 self.layout_combo.addItem(label, layout.get("id", index))
                 self.layout_combo.setItemData(row, index, _LAYOUT_INDEX)
                 self.layout_combo.setItemData(row, label, Qt.ItemDataRole.ToolTipRole)
             if self.layout_combo.count():
                 self.layout_combo.setCurrentIndex(max(0, self.layout_combo.findData(previous_id)))
-        self.task_mode.setVisible(bool(self._layouts))
+        self._populate_variants()
+        self.task_mode.setVisible(bool(self._layouts) or air)
         self.layout_combo.setVisible(bool(self._layouts))
         self.layout_combo.setEnabled(self.layout_combo.count() > 0)
 
+    def _populate_variants(self, *_args):
+        index = self._selected_layout_index()
+        layout = self._layouts[index] if 0 <= index < len(self._layouts) else {}
+        bounds = self._br_bounds()
+        key = (self._layout_scene, layout.get("id"), bounds)
+        previous = self.zone_variant() if key == getattr(self, "_variant_key", None) else None
+        self._variant_key = key
+        variants = layout.get("bomb_variants", ())
+        ranges = layout.get("flight_ranges", ())
+        with QSignalBlocker(self.zone_combo):
+            self.zone_combo.clear()
+            for idx, (interval, bomb, sites) in enumerate(ranges):
+                if bounds and not air_missions.overlaps(interval, bounds):
+                    continue
+                show = interval if not bounds else (max(interval[0], bounds[0]), min(interval[1], bounds[1]))
+                parts = ["BR " + air_missions.br_text(show)]
+                fields = sum(s[0] in ("field", "reload") for s in sites)
+                if fields:
+                    parts.append(tr("机场 {0}", fields))
+                if variants:
+                    tag, (blue, red) = variants[bomb]
+                    if tag:
+                        parts.append(tr(air_missions.VARIANT_LABELS[tag]))
+                    parts.append(tr("候选 蓝 {0} / 红 {1}", len(blue), len(red)))
+                self.zone_combo.addItem(" · ".join(parts), idx)
+            if previous is not None:
+                self.zone_combo.setCurrentIndex(max(0, self.zone_combo.findData(previous)))
+        self.zone_combo.setVisible(len(ranges) > 1 and self.zone_combo.count() > 0)
+
+    def zone_variant(self):
+        return self.zone_combo.currentData() or 0
+
     def _filter_layouts(self, _index: int) -> None:
         previous_id = self.layout_combo.currentData()
-        self._populate_layouts(previous_id)
-        if self.embedded and self._current() and self._current() == self.win._scene and self.win._map_locked:
+        old_scene = self._current()
+        if self._current_kind() == "air":
+            self._apply_search()
+        else:
+            self._populate_layouts(previous_id)
+        if not self.embedded or not self._current() or not self.win._map_locked:
+            return
+        if self._current() == self.win._scene:
             self.win.show_public_layout(self._selected_layout_index(), difficulty=self.task_mode.currentData(),
-                                        spawn_only=self.layout_combo.currentData() == previous_id)
+                                        spawn_only=self._current_kind() != "air" and self.layout_combo.currentData() == previous_id,
+                                        zone_variant=self.zone_variant())
+        elif self._current_kind() == "air" and old_scene == self.win._scene:
+            self._load()
 
     def _selected_layout_index(self) -> int:
         index = self.layout_combo.currentData(_LAYOUT_INDEX)
@@ -569,7 +691,8 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
             return
         scene = self._current()
         if scene and scene == self.win._scene and self.win._map_locked:
-            self.win.show_public_layout(self._selected_layout_index(), difficulty=self.task_mode.currentData())
+            self.win.show_public_layout(self._selected_layout_index(), difficulty=self.task_mode.currentData(),
+                                        zone_variant=self.zone_variant())
         else:
             self._load()
 
@@ -661,7 +784,7 @@ class MapLibraryDialog(QDialog, _KindFilterMixin):
             n += 1
         QMessageBox.information(
             self, tr("标记完成"),
-            tr('已把 {0} 张未分类地图标为陆战。\n两用地图可在「地图库管理 → 修改分类」中选择「陆战+空战」。', n))
+            tr('已把 {0} 张未分类地图标为陆战。', n))
         self._reload()
 
     def _merge_dups(self) -> None:

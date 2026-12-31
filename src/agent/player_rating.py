@@ -9,9 +9,12 @@ ThunderSkill 不是官方接口，没有公开文档；这里只读 `stats.rank`
 """
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
+import heapq
+from itertools import count
 import logging
+import math
+import re
 import threading
 import time
 from typing import Iterable
@@ -33,7 +36,7 @@ MAX_ATTEMPTS = 2              # 每人每局最多查几次
 
 # ThunderSkill 七档评级 → 四档字母。键是去掉 "player"、转小写后的原文。
 GRADE_BY_RANK = {
-    "outstanding": "S", "excellent": "S",
+    "unique": "S", "outstanding": "S", "excellent": "S",
     "good": "A", "above average": "A",
     "average": "B",
     "bad": "C", "below average": "C", "terrible": "C",
@@ -53,12 +56,12 @@ class PlayerRating:
 
     @property
     def badge(self) -> str:
-        """昵称后面显示的标记；查询失败时不显示。"""
+        """区分未评级、找不到资料和请求失败，避免误认为低分。"""
         if self.state == "ok":
-            return self.grade or "?"
+            return self.grade or tr("未评")
         if self.state == "missing":
             return "—"
-        return ""
+        return "!"
 
 
 def grade_for_rank(rank: str) -> str:
@@ -66,15 +69,19 @@ def grade_for_rank(rank: str) -> str:
     return GRADE_BY_RANK.get(key, "")
 
 
+_BOX_CLAN = re.compile(r"^[\u2500-\u257f]\S{1,24}[\u2500-\u257f]\s+")
+
+
 def lookup_nick(display: str) -> str:
-    """查询用的昵称：去掉联队前缀，保留昵称本身。"""
-    return split_clan(display)[1].strip()
+    """额外识别 HUD 里的框线联队装饰，保留大小写、平台符号和 # 编号。"""
+    return _BOX_CLAN.sub("", split_clan(display)[1]).strip()
 
 
 def _number(value) -> float:
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else 0.0
+    except (TypeError, ValueError, OverflowError):
         return 0.0
 
 
@@ -82,6 +89,8 @@ def parse_rating(nick: str, payload) -> PlayerRating:
     stats = payload.get("stats") if isinstance(payload, dict) else None
     if not isinstance(stats, dict):
         raise ValueError("缺少 stats")
+    if stats.get("nick") and str(stats["nick"]).strip().casefold() != nick.casefold():
+        return PlayerRating(nick, "error", detail="返回的昵称不匹配")
     rank = str(stats.get("rank") or "").strip()
     modes = []
     for code, label in MODE_LABELS:
@@ -100,7 +109,7 @@ def classify_response(nick: str, response: httpx.Response) -> tuple[PlayerRating
     status = response.status_code
     if status == 404:
         return PlayerRating(nick, "missing", detail="ThunderSkill 未收录"), 0.0
-    content_type = response.headers.get("content-type", "")
+    content_type = response.headers.get("content-type", "").lower()
     if status in (403, 429, 503) or (status == 200 and "json" not in content_type):
         return None, BLOCK_PAUSE                     # 限流或人机验证页
     if status != 200:
@@ -121,7 +130,9 @@ class PlayerRatingService(QThread):
                  user_agent: str = "WTMonitorTerminal", interval: float = REQUEST_INTERVAL):
         super().__init__(parent)
         self._condition = threading.Condition()
-        self._pending: deque[tuple[int, str, str, int]] = deque()
+        # 按最早可查时间排序。只有服务端限流/验证才暂停整队。
+        self._pending: list[tuple[float, int, int, str, str, int]] = []
+        self._sequence = count()  # Windows 单调时钟可能连续读到相同值，保留入队顺序。
         self._queued: set[str] = set()
         self._results: dict[str, PlayerRating] = {}
         self._generation = 0
@@ -152,7 +163,8 @@ class PlayerRatingService(QThread):
                 if not key or not nick or key in self._queued:
                     continue
                 self._queued.add(key)
-                self._pending.append((self._generation, key, nick, 1))
+                heapq.heappush(self._pending, (time.monotonic(), next(self._sequence),
+                                               self._generation, key, nick, 1))
                 added += 1
             if added:
                 self._condition.notify_all()
@@ -167,20 +179,28 @@ class PlayerRatingService(QThread):
         with self._condition:
             return len(self._results), len(self._queued)
 
+    def summary(self) -> str:
+        with self._condition:
+            total = len(self._queued)
+            results = tuple(self._results.values())
+        if not total:
+            return tr("等待识别玩家")
+        graded = sum(bool(r.grade) for r in results)
+        parts = [tr("已查 {0}/{1} 人", len(results), total), tr("有评级 {0}", graded)]
+        for label, count in (
+            ("未评 {0}", sum(r.state == "ok" and not r.grade for r in results)),
+            ("查无资料 {0}", sum(r.state == "missing" for r in results)),
+            ("失败 {0}", sum(r.state == "error" for r in results)),
+        ):
+            if count:
+                parts.append(tr(label, count))
+        return " · ".join(parts)
+
     def stop(self) -> None:
         with self._condition:
             self._stopping = True
             self._pending.clear()
             self._condition.notify_all()
-
-    def _wait(self, epoch: int, seconds: float) -> bool:
-        """等待到时或被停止/换代；返回 False 表示应放弃这条请求。"""
-        if seconds > 0:
-            with self._condition:
-                self._condition.wait_for(lambda: self._stopping or epoch != self._generation,
-                                         timeout=seconds)
-        with self._condition:
-            return not self._stopping and epoch == self._generation
 
     def run(self) -> None:
         threading.current_thread().name = "wt-rating"
@@ -189,13 +209,17 @@ class PlayerRatingService(QThread):
         try:
             while True:
                 with self._condition:
-                    while not self._pending and not self._stopping:
-                        self._condition.wait()
-                    if self._stopping:
+                    while not self._stopping:
+                        if not self._pending:
+                            self._condition.wait()
+                            continue
+                        delay = max(self._pending[0][0], next_request) - time.monotonic()
+                        if delay <= 0:
+                            _, _, epoch, key, nick, attempt = heapq.heappop(self._pending)
+                            break
+                        self._condition.wait(timeout=delay)
+                    else:
                         return
-                    epoch, key, nick, attempt = self._pending.popleft()
-                if not self._wait(epoch, next_request - time.monotonic()):
-                    continue
                 next_request = time.monotonic() + self._interval
                 pause = 0.0
                 try:
@@ -205,30 +229,40 @@ class PlayerRatingService(QThread):
                                               transport=self._transport, follow_redirects=False)
                     response = client.get(RATING_URL.format(nick=quote(nick, safe="")))
                     rating, pause = classify_response(nick, response)
-                except httpx.HTTPError:
+                except Exception:
+                    # 异常代理（httpx.InvalidURL 等）、传输错误或异常响应都不能让后台线程退出。
                     rating, pause = None, RETRY_DELAY
-                if pause:
+                    if client is not None:
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+                        client = None
+                if pause >= BLOCK_PAUSE:
                     next_request = max(next_request, time.monotonic() + pause)
-                    if pause >= BLOCK_PAUSE:
-                        log.info("联网评分：ThunderSkill 暂时拒绝查询，%d 秒后重试", int(pause))
-                        self.status_changed.emit(epoch, "ThunderSkill 暂时拒绝查询，稍后重试")
+                    log.info("联网评分：ThunderSkill 暂时拒绝查询，%d 秒后重试", int(pause))
+                    self.status_changed.emit(epoch, "ThunderSkill 暂时拒绝查询，稍后重试")
+                else:
+                    self.status_changed.emit(epoch, "")
                 if rating is None:
                     if attempt < MAX_ATTEMPTS:
                         with self._condition:
-                            if epoch == self._generation:
-                                self._pending.append((epoch, key, nick, attempt + 1))
+                            if epoch == self._generation and not self._stopping:
+                                heapq.heappush(self._pending, (time.monotonic() + pause, next(self._sequence),
+                                                               epoch, key, nick, attempt + 1))
                         continue
                     rating = PlayerRating(nick, "error", detail="查询失败")
-                elif pause == 0.0:
-                    self.status_changed.emit(epoch, "")
                 with self._condition:
-                    if epoch != self._generation:
+                    if epoch != self._generation or self._stopping:
                         continue
                     self._results[key] = rating
                 self.rated.emit(epoch, key, rating)
         finally:
             if client is not None:
-                client.close()
+                try:
+                    client.close()
+                except Exception:
+                    pass
 
 
 def rating_tooltip(rating: PlayerRating | None) -> str:
@@ -236,10 +270,15 @@ def rating_tooltip(rating: PlayerRating | None) -> str:
     if rating is None:
         return tr("联网评分：查询中")
     if rating.state == "missing":
-        return tr("联网评分：ThunderSkill 未收录该昵称")
+        return tr("联网评分：ThunderSkill 未找到该昵称（404）")
     if rating.state == "error":
         return tr("联网评分：{0}", tr(rating.detail or "查询失败"))
-    lines = [tr("联网评分：{0}（ThunderSkill：{1}）", rating.grade or "?", rating.rank or tr("无评级"))]
+    lines = [tr("联网评分：{0}（ThunderSkill：{1}）", rating.badge, rating.rank or tr("无评级"))]
+    if not rating.grade:
+        if not rating.rank or rating.rank.casefold() == "does not play":
+            lines.append(tr("该档案没有有效评级"))
+        else:
+            lines.append(tr("暂时无法识别该评级"))
     for label, efficiency, winrate, battles in rating.modes:
         lines.append(tr("  {0}：效率 {1:.1f}% · 胜率 {2:.1f}% · {3} 场", tr(label), efficiency, winrate, battles))
     if rating.updated:

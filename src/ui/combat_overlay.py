@@ -37,11 +37,13 @@ _DAMAGE_DEALT_GREEN = "#76dfba"
 _DAMAGE_TAKEN_RED = "#ff89a4"
 
 
-class _CombatCard(QFrame):
-    _VALUE_WIDTH = 64
+class CombatCard(QFrame):
+    """Compact timed card shared by the combat overlay and in-window notices."""
 
-    def __init__(self, parent: QWidget, *, scrolling: bool = True, scale: float = 1.0):
+    def __init__(self, parent: QWidget, *, scrolling: bool = True, scale: float = 1.0,
+                 value_width: int = 64):
         super().__init__(parent)
+        self._value_width = value_width
         self._scale = max(0.5, min(2.0, float(scale)))
         self._contents: dict | None = None
         self._bilingual: dict | None = None
@@ -145,7 +147,7 @@ class _CombatCard(QFrame):
         size = self._px(base_size)
         self._style_label(self.value, size, color, bold=True)
         advance = self.value.fontMetrics().horizontalAdvance(cue)
-        value_cap = self._px(self._VALUE_WIDTH)
+        value_cap = self._px(self._value_width)
         pad = self._px(2)
         if advance + pad > value_cap and advance > 0:
             size = max(self._px(12), size * (value_cap - pad) // advance)
@@ -233,8 +235,8 @@ class CombatOverlay(QWidget):
         self._ttl = float(ttl)
         self._max_rows = max(1, int(max_rows))
         self._clock = clock or time.monotonic
-        self._rows: list[_CombatCard] = []
-        self._chat_rows: list[_CombatCard] = []
+        self._rows: list[CombatCard] = []
+        self._chat_rows: list[CombatCard] = []
         self._active_alert: NearbyDeathNotice | RampageNotice | None = None
         self._legacy_position = (-1, -1)
         self._position_preference: dict | None = None
@@ -251,13 +253,13 @@ class CombatOverlay(QWidget):
         self._layout = lay = QVBoxLayout(self._stack)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-        self._alert_card = _CombatCard(self._stack, scale=self._scale)
+        self._alert_card = CombatCard(self._stack, scale=self._scale)
         self._alert_card.hide()
         lay.addWidget(self._alert_card, alignment=Qt.AlignRight)
         self._rows_lay = QVBoxLayout()
         self._rows_lay.setContentsMargins(0, 0, 0, 0)
         lay.addLayout(self._rows_lay)
-        self._briefing_card = _CombatCard(self._stack, scrolling=False, scale=self._scale)
+        self._briefing_card = CombatCard(self._stack, scrolling=False, scale=self._scale)
         self._briefing_card.progress.hide()
         self._briefing_card.hide()
         lay.addWidget(self._briefing_card, alignment=Qt.AlignRight)
@@ -282,7 +284,7 @@ class CombatOverlay(QWidget):
             return
         mine = item.category == "self_action"
         name, vehicle = (event.victim, event.victim_vehicle) if mine else (event.actor, event.actor_vehicle)
-        card = _CombatCard(self._stack, scale=self._scale)
+        card = CombatCard(self._stack, scale=self._scale)
         title = tr("你{0}" if mine else "你被{0}", display_verb(event.verb)).capitalize()
         card.set_contents(title=title,
                           primary=vehicle or tr("载具不明"), secondary=name or "",
@@ -316,7 +318,7 @@ class CombatOverlay(QWidget):
 
     # ------------------------------------------------------------------ 清理
     def add_translation(self, message, translated: str) -> None:
-        card = _CombatCard(self._stack, scrolling=False, scale=self._scale)
+        card = CombatCard(self._stack, scrolling=False, scale=self._scale)
         title = message.sender + (f" · {message.channel}" if message.channel else "")
         card.set_bilingual(title, translated, message.text)
         card.progress.setStyleSheet("QProgressBar { border: none; background: #32414b; }"
@@ -400,7 +402,7 @@ class CombatOverlay(QWidget):
         if self._timer.interval() != interval:
             self._timer.setInterval(interval)
 
-    def _drop(self, card: _CombatCard) -> None:
+    def _drop(self, card: CombatCard) -> None:
         self._rows_lay.removeWidget(card)
         self._chat_lay.removeWidget(card)
         card.hide()

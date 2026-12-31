@@ -43,10 +43,10 @@ class FireControlMarker(QGraphicsItemGroup):
         pen.setColor(QColor("#d93832" if red else "#101010"))
         self._ink.setPen(pen)
 
-    def set_info(self, text: str, color: str = "#ffffff") -> None:
-        """框下方的距离/转向提示；text 为空时隐藏。"""
+    def set_info(self, text: str, color: str = "#ffffff", *, above: bool = False) -> None:
+        """框旁的距离/转向提示；text 为空时隐藏。"""
         self._label.set_text(text, color)
-        self._label.place(0.0, 24.0)
+        self._label.place(0.0, -24.0 - self._label.size()[1] if above else 24.0)
 
     def info_text(self) -> str:
         return self._label.text()

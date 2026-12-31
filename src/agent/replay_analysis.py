@@ -6,6 +6,12 @@ from pathlib import Path
 from zipfile import ZipFile
 
 
+def replay_path(data_root: Path, resources: Path) -> Path:
+    """保留用户自己的数据，缺失时使用随程序更新的只读副本。"""
+    custom = data_root / "replays.zip"
+    return custom if custom.is_file() else resources / "assets" / "replays.zip"
+
+
 def mission_key(level, layout):
     return f"{level}/{Path(layout.get('source') or '').stem}"
 

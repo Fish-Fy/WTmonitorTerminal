@@ -54,10 +54,10 @@ class BombTargetMarker(QGraphicsItemGroup):
             rect = rect.united(QRectF(pos.x(), pos.y(), width, height))
         return rect
 
-    def set_info(self, text: str, color: str = "#ffd23f") -> None:
+    def set_info(self, text: str, color: str = "#ffd23f", *, above: bool = False) -> None:
         self.prepareGeometryChange()
         self._label.set_text(text, color)
-        self._label.place(0.0, 19.0)
+        self._label.place(0.0, -19.0 - self._label.size()[1] if above else 19.0)
 
     def info_text(self) -> str:
         return self._label.text()

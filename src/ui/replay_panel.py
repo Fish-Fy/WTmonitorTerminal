@@ -334,6 +334,7 @@ class ReplayPanel(QWidget):
         self._total = 0
         self._unknown = 0
         self._boxed = False
+        self._heatmap_view = False
         self._ranking: list[tuple[str, int]] = []
 
         root = QVBoxLayout(self)
@@ -789,8 +790,6 @@ class ReplayPanel(QWidget):
         with QSignalBlocker(self.kills_check), QSignalBlocker(self.deaths_check):
             self.kills_check.setText(f"击杀 {self._kills_count}")
             self.deaths_check.setText(f"阵亡 {self._deaths_count}")
-        self.kills_check.setVisible(not self._boxed)
-        self.deaths_check.setVisible(not self._boxed)
         for control in (self.kill_mode_radio, self.death_mode_radio, self.clear_box_button, self.ranking_label):
             control.setVisible(self._boxed)
 
@@ -863,12 +862,20 @@ class ReplayPanel(QWidget):
         self.hi_label.setText(_fmt_mmss(self._hi))
         self.duration_label.setText("时长 " + _fmt_mmss(max(0, self._hi - self._lo)))
 
+    def set_heatmap_view(self, enabled: bool) -> None:
+        self._heatmap_view = enabled
+        self._sync_area_text()
+
     def _sync_area_text(self) -> None:
-        self.area_stats_label.setText(
-            f"区域统计　击杀 {self._kills_count}　阵亡 {self._deaths_count}"
-            "<br><span style='color:#ff403d'>● 击杀方</span>　─　"
-            "<span style='color:#3896ff'>■ 阵亡方</span>"
-        )
+        title = "本地回放" if self._heatmap_view else "区域统计"
+        text = f"{title}　击杀 {self._kills_count}　阵亡 {self._deaths_count}"
+        text += ("<br><span style='color:#ff403d'>● 击杀方</span>　─　"
+                 "<span style='color:#3896ff'>■ 阵亡方</span>")
+        self.kills_check.setVisible(not self._boxed and not self._heatmap_view)
+        self.deaths_check.setVisible(not self._boxed and not self._heatmap_view)
+        self.match_label.setVisible(self._boxed or not self._heatmap_view)
+        self.unknown_label.setVisible(self._boxed or not self._heatmap_view)
+        self.area_stats_label.setText(text)
         self.area_stats_label.setVisible(self._boxed)
         self.box_hint.setVisible(not self._boxed)
 

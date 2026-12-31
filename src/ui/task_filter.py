@@ -7,6 +7,10 @@ from ..i18n import language, map_name, tr
 from ..agent.task_layout import TASK_MODES
 
 _MISSION_TYPES = {
+    "竞速赛": "Race", "试飞": "Test flight",
+    "无间断作战": "Enduring Confrontation",
+    "海战": "Naval", "直升机": "Helicopter", "轻型载具": "Light vehicles",
+    "舰艇": "Ships", "陆海目标": "Ground and naval targets",
     "战区控制": "Domination", "战区争夺": "Conquest", "战区攻陷": "Battle",
     "战区防御": "Assault", "战区推进": "Advance", "战线推进": "Advance", "战区突破": "Break",
     "战区割据": "Sector Control", "军事行动": "Operation", "前线作战": "Front Line",
@@ -66,8 +70,8 @@ _MISSION_LOCATIONS = {
 }
 
 
-def task_mode_combo() -> QComboBox:
-    combo = QComboBox()
+def task_mode_combo(combo_class=QComboBox) -> QComboBox:
+    combo = combo_class()
     for mode, label in (("all", tr("全部模式")), *TASK_MODES.items(), ("other", tr("其他"))):
         combo.addItem(tr(label), mode)
     combo.setToolTip(tr("按游戏模式筛选任务"))
@@ -94,9 +98,22 @@ def _mission_location(location: str) -> str:
 
 
 def mission_name(name: str) -> str:
-    if language() != "en":
-        return name
+    # 任务文本使用游戏专用字体码位。只替换模式标签，不改任务 ID 和地名。
     title, *tags = name.split(" · ")
+    if title.startswith("【") and "】" in title:
+        mode, rest = title[1:].split("】", 1)
+        if mode.startswith("┚"):
+            mode = mode[1:].strip()
+            if not mode.startswith(("海域", "海上")):
+                mode = "海战 · " + mode
+        mode = (mode.replace("⋡ ", "直升机 · ")
+                .replace(" ⋣/⋩", "（陆海目标）").replace(" ⋤/⋩", "（轻型载具/舰艇）")
+                .replace(" ⋣", "").replace(" ⋤", "（轻型载具）").replace(" ⋩", "（舰艇）"))
+        title = f"【{mode}】{rest}"
+    elif title.startswith("┚ "):
+        title = "海战 · " + title[2:]
+    if language() != "en":
+        return " · ".join([title, *tags])
     mode, separator, location = title.removeprefix("【").partition("】")
     if separator and title.startswith("【"):
         mode = _MISSION_TYPE.sub(lambda match: _MISSION_TYPES.get(match[0], match[0]), mode)

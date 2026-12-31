@@ -1,19 +1,43 @@
 """Offline replay controls and viewport interactions for the map library."""
 import logging
-from pathlib import Path
 from zipfile import ZipFile, BadZipFile
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QSignalBlocker, QTimer, QThreadPool, Signal
 from PySide6.QtGui import QColor, QPainter, QRegion
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QComboBox, QLabel
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QHBoxLayout, QLabel,
+                               QPushButton, QVBoxLayout, QWidget)
 
 from ..agent import mapimg
-from ..agent.replay_analysis import Selection, read_map, read_task, mission_key, select
-from ..i18n import map_name
+from ..agent.replay_analysis import Selection, read_map, read_task, mission_key, replay_path, select
+from ..agent.uiprefs import REPLAY_LAYERS
+from ..i18n import map_name, tr
+from .heatmap_panel import _HeatmapSlider
 from .task_filter import mission_name
 from .replay_paint import ReplayLayer, draw_selection
 from .replay_motion import MotionGeometry
 from .replay_panel import ReplayPanel
+
+
+def _opacity_control(title, minimum):
+    row = QWidget()
+    layout = QHBoxLayout(row)
+    layout.setContentsMargins(0, 0, 0, 0)
+    caption = QLabel(title)
+    slider = _HeatmapSlider(Qt.Horizontal)
+    slider.setRange(minimum, 100)
+    slider.setMinimumHeight(24)
+    slider.setAccessibleName(title)
+    slider.setTracking(False)
+    caption.setBuddy(slider)
+    value = QLabel()
+    value.setMinimumWidth(value.fontMetrics().horizontalAdvance("100%"))
+    value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    slider.sliderMoved.connect(lambda percent: value.setText(f"{percent}%"))
+    slider.valueChanged.connect(lambda percent: value.setText(f"{percent}%"))
+    layout.addWidget(caption)
+    layout.addWidget(slider, 1)
+    layout.addWidget(value)
+    return row, slider, value
 
 
 def _render_layer(result, key):
@@ -33,9 +57,6 @@ class ReplayWorkspace(QWidget):
     def __init__(self, win, editor):
         super().__init__()
         self.win, self.editor, self.view = win, editor, win.map_view
-        user_replays = win.data_root / 'replays.zip'
-        self.path = user_replays if user_replays.is_file() else (
-            Path(__file__).resolve().parents[2] / 'assets' / 'replays.zip')
         self.box = self.anchor = self.hover = None
         self.events, self.cars = [], {}
         self.result = Selection()
@@ -59,9 +80,30 @@ class ReplayWorkspace(QWidget):
         self.note.setProperty('muted', True)
         self.note.setWordWrap(True)
         self.panel = ReplayPanel()
+        self._heatmap_view = False
+        self.layer_controls = QWidget()
+        controls = QVBoxLayout(self.layer_controls)
+        controls.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.layer_group = QButtonGroup(self)
+        self.layer_buttons = {}
+        for key, label in REPLAY_LAYERS.items():
+            button = QPushButton(tr(label))
+            button.setCheckable(True)
+            button.setProperty("sidebarNav", True)
+            button.clicked.connect(lambda checked, mode=key: self._select_layer(mode))
+            self.layer_group.addButton(button)
+            self.layer_buttons[key] = button
+            row.addWidget(button)
+        controls.addLayout(row)
+        self.opacity_row, self.opacity, self.opacity_label = _opacity_control(tr("热力图透明度"), 1)
+        self.opacity.valueChanged.connect(self._set_opacity)
+        controls.addWidget(self.opacity_row)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 0, 6, 4)
         layout.addWidget(self.task)
+        layout.addWidget(self.layer_controls)
         layout.addWidget(self.note)
         layout.addWidget(self.panel)
         layout.addStretch()
@@ -70,12 +112,58 @@ class ReplayWorkspace(QWidget):
         self.panel.clear_requested.connect(self.clear)
         self.hide()
 
+    def _select_layer(self, mode):
+        if self.win.ui_prefs.replay_layer != mode:
+            self.win.ui_prefs.replay_layer = mode
+            self.win._save_ui_prefs()
+        self.win._refresh_heatmap()
+
+    def _set_opacity(self, value):
+        self.win.ui_prefs.replay_heatmap_opacity = value
+        self.win._save_ui_prefs()
+        self.win._refresh_heatmap()
+
+    def sync_layers(self, status, visible):
+        # Keep the selection and filtered results intact, even while the image decodes.
+        mode = self.win.ui_prefs.replay_layer
+        self._heatmap_view = mode == "heatmap" and not status
+        self.panel.set_heatmap_view(self._heatmap_view)
+        self.opacity_row.setVisible(self._heatmap_view)
+        self.opacity_label.setText(f"{self.opacity.value()}%")
+        if mode == "points":
+            note = tr("陆战历史 · 出生侧按开局路线推断，时间轴截至最后一次交战。左键框选，松开后统计，中键平移，悬停突出单条连线。")
+        elif status:
+            note = tr("{0}，已显示回放点位。", status)
+        elif not visible:
+            note = tr("正在加载第三方热力图…")
+        else:
+            note = tr("左键框选显示本地交战点和连线，悬停高亮。清除框选后只看热力图。")
+        self.note.setText(note)
+        if not self._show_replay:
+            self.hover = None
+            if self._layer is not None:
+                self._layer.hot = -1
+        self.view.viewport().update()
+
+    @property
+    def _show_replay(self):
+        # While dragging, result still belongs to the previous box or the entire map.
+        return not self._heatmap_view or (
+            self.box is not None and self.anchor is None and bool(self.result.pairs)
+        )
+
     def enter(self):
         self.win._end_edit_if_active()
         self.show()
         self.panel.hide()
+        self.layer_controls.hide()
+        prefs = self.win.ui_prefs
+        self.layer_buttons[prefs.replay_layer].setChecked(True)
+        with QSignalBlocker(self.opacity):
+            self.opacity.setValue(prefs.replay_heatmap_opacity or prefs.heatmap_opacity or 55)
         self.task.clear()
         self.task.hide()
+        self.path = replay_path(self.win.data_root, self.win.resource_root)
         try:
             with ZipFile(self.path) as z:
                 self.keys = set(z.namelist())
@@ -144,7 +232,9 @@ class ReplayWorkspace(QWidget):
         self.view.replay_workspace = None
         self.anchor = self.hover = self.box = None
         self.panel.hide()
+        self.layer_controls.hide()
         self.events = []
+        self.result = Selection()
         self.view.viewport().update()
         scene, j = self.task.itemData(index)
         meta = mapimg.read_meta(self.win.data_root, scene)
@@ -171,8 +261,9 @@ class ReplayWorkspace(QWidget):
         except (OSError, ValueError, IndexError, KeyError, TypeError, BadZipFile):
             logging.exception('Replay archive read failed')
             self.note.setText('无法读取此任务的回放数据')
+            self.win._refresh_heatmap()
             return
-        self.note.setText('陆战历史 · 出生侧按开局路线推断，时间轴截至最后一次交战。左键框选，松开后统计，中键平移，悬停突出单条连线。')
+        self.layer_controls.show()
         self.previous_tracking = self.view.viewport().hasMouseTracking()
         self.view.viewport().setMouseTracking(True)
         self.view.replay_workspace = self
@@ -203,7 +294,7 @@ class ReplayWorkspace(QWidget):
         pending = self._zoom_timer.isActive()
         start = self._target_zoom if pending else self.view._zoom
         self._target_zoom = self.view.wheel_target(start, steps)
-        self.hover = QPointF(pos) if self.box and self.anchor is None else None
+        self.hover = QPointF(pos) if self.box and self.anchor is None and self._show_replay else None
         if not pending:
             self._zoom_timer.start(0)
 
@@ -258,6 +349,8 @@ class ReplayWorkspace(QWidget):
         self.view.viewport().update()
 
     def _set_hover(self, pos):
+        if pos is not None and not self._show_replay:
+            return
         self.hover = pos
         if self._motion.isActive():
             return
@@ -290,7 +383,7 @@ class ReplayWorkspace(QWidget):
             self._moving()
             return False
         if kind == QEvent.MouseButtonRelease and event.button() == Qt.MiddleButton:
-            if self._motion.isActive() and self.box:
+            if self._motion.isActive() and self.box and self._show_replay:
                 self.hover = QPointF(event.position())
             return False
         if kind == QEvent.MouseMove and self.anchor is None:
@@ -327,13 +420,16 @@ class ReplayWorkspace(QWidget):
         return (view.viewportTransform(), vp.size(), vp.devicePixelRatioF(), view._img_w, view._img_h)
 
     def paint(self, painter):
+        show_replay = self._show_replay
+        if not show_replay and not self.box:
+            return
         view = self.view
         vp = view.viewport()
         key = self._viewport_key()
         transform = key[0]
-        preview = self._motion.isActive()
+        preview = show_replay and self._motion.isActive()
         needs_render = False
-        if not preview and (self._layer is None or self._view_key != key):
+        if show_replay and not preview and (self._layer is None or self._view_key != key):
             if len(self.result.pairs) >= MotionGeometry.DENSE and self._failed_render != key:
                 preview = True
                 needs_render = True
@@ -346,17 +442,22 @@ class ReplayWorkspace(QWidget):
         painter.save()
         try:
             painter.resetTransform()
-            painter.fillRect(vp.rect(), QColor(5, 12, 22, 64))
+            if not self._heatmap_view:
+                painter.fillRect(vp.rect(), QColor(5, 12, 22, 64))
             painter.setRenderHint(QPainter.Antialiasing)
             if self.box:
                 x, y, u, v = self.box
-                box = QRectF(x*view._img_w, y*view._img_h,
-                             (u-x)*view._img_w, (v-y)*view._img_h)
-                draw_selection(painter, transform.mapRect(box))
-            if preview:
-                self._geometry.draw(painter, transform, view._img_w, view._img_h)
-            else:
-                self._layer.draw(painter)
+                box = transform.mapRect(QRectF(x*view._img_w, y*view._img_h,
+                                               (u-x)*view._img_w, (v-y)*view._img_h))
+                if not self._heatmap_view:
+                    draw_selection(painter, box)
+            if show_replay:
+                if preview:
+                    self._geometry.draw(painter, transform, view._img_w, view._img_h)
+                else:
+                    self._layer.draw(painter)
+            if self.box and self._heatmap_view:
+                draw_selection(painter, box, fill=False)
         finally:
             painter.restore()
         if needs_render:

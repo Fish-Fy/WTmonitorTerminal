@@ -65,12 +65,16 @@ def _draw_endpoint_pair(painter, kx, ky, vx, vy, kill_brush, death_brush):
     painter.drawRect(QRectF(vx - h, vy - h, h + h, h + h))
 
 
-def draw_selection(painter, box):
-    painter.setPen(_round_pen(QColor(10, 14, 19, 180), 2.6))
+def draw_selection(painter, box, *, fill=True):
+    painter.setPen(_round_pen(QColor(10, 14, 19, 180), 2.6 if fill else 4.0))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawRect(box)
-    painter.setPen(_PEN_BOX)
-    painter.setBrush(_GOLD_FILL)
+    if fill:
+        painter.setPen(_PEN_BOX)
+        painter.setBrush(_GOLD_FILL)
+    else:
+        # Keep the rectangle legible over the dense red/blue texture without tinting it.
+        painter.setPen(_round_pen(QColor("#ffe296"), 1.8))
     painter.drawRect(box)
 
 
@@ -122,7 +126,7 @@ class ReplayLayer:
             painter.drawImage(0, 0, self.image)
             return
         painter.save()
-        painter.setOpacity(.25)
+        painter.setOpacity(painter.opacity() * .25)
         painter.drawImage(0, 0, self.image)
         painter.restore()
         _highlight(painter, self.pairs[self.hot])

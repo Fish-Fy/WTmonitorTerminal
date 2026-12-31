@@ -20,6 +20,7 @@ from typing import Any
 
 from .fitting import DEFAULT_FOLLOW_ZOOM, FOLLOW_ZOOM_RANGE
 from .live_maps import MAP_MODES
+from .fire_navigation import FirePrefs
 from .overlay_position import normalize_overlay_position
 from ..i18n import DEFAULT_LANGUAGE, normalize_language
 
@@ -37,6 +38,7 @@ HEATMAP_CONTROLS = {
     "heatmap_blue": ("蓝色强度", 200),
 }
 HEATMAP_SWITCHES = ("heatmap_live", "heatmap_library")
+REPLAY_LAYERS = {"points": "回放点位", "heatmap": "第三方热力图"}
 
 # 面板 key -> 标题(右键「面板」子菜单与折叠标题共用)
 LABELS: dict[str, str] = {
@@ -91,11 +93,13 @@ class UiPrefs:
     # 警戒比例沿用旧键。None = 没动过，跟随 config.yaml。
     guard_radius: float | None = None
     guard_circle: bool = True
-    ccrp_turn_hint: bool = False      # 火控目标旁显示"向左/右偏几度"
     teammate_trails: bool = False
+    zone_candidates: bool = False
+    fire: FirePrefs = field(default_factory=FirePrefs)
     teammate_deaths: bool = False
     teammate_heading: bool = False
     fixed_crop: bool = False
+    follow_player: bool = False        # 跟随玩家偏好，手动查看地图仅在当前对局暂停
     follow_zoom: float = DEFAULT_FOLLOW_ZOOM
     # 叠加显示开关(姿态仪/仪表…): None = 没动过(用 config.yaml→attitude.show), 存的是"开着的项"
     overlay_items: list[str] | None = None
@@ -109,6 +113,7 @@ class UiPrefs:
     nearby_death_popup: bool = True
     chat_translation: bool = False
     online_rating: bool = False      # 联网评分（ThunderSkill），默认关；只存开关，结果不落盘
+    tier_arcade: bool = False
     show_ticket_eta: bool = True
     window_layout: str = "auto"
     window_geometry: tuple[int, int, int, int] | None = None
@@ -122,6 +127,8 @@ class UiPrefs:
     roster_name_width: int = 150
     heatmap_live: bool = False
     heatmap_library: bool = False
+    replay_layer: str = "points"
+    replay_heatmap_opacity: int | None = None
     heatmap_opacity: int = 55
     map_base_opacity: int = 100
     heatmap_contrast: int = 100
@@ -205,6 +212,8 @@ class UiPrefs:
             "window_layout": self.window_layout,
             "desktop_map_mode": self.desktop_map_mode,
             "phone_map_mode": self.phone_map_mode,
+            "replay_layer": self.replay_layer,
+            "replay_heatmap_opacity": self.replay_heatmap_opacity,
             "roster_name_width": self.roster_name_width,
             "alive_only": bool(self.alive_only),
             "nation_assist": bool(self.nation_assist),
@@ -215,14 +224,17 @@ class UiPrefs:
             "nearby_death_popup": self.nearby_death_popup,
             "chat_translation": self.chat_translation,
             "online_rating": bool(self.online_rating),
+            "tier_arcade": bool(self.tier_arcade),
             "show_ticket_eta": self.show_ticket_eta,
             "guard_radius": self.guard_radius,
             "guard_circle": self.guard_circle,
-            "ccrp_turn_hint": self.ccrp_turn_hint,
             "teammate_trails": self.teammate_trails,
+            "zone_candidates": self.zone_candidates,
+            "fire": self.fire.dump(),
             "teammate_deaths": self.teammate_deaths,
             "teammate_heading": self.teammate_heading,
             "fixed_crop": self.fixed_crop,
+            "follow_player": bool(self.follow_player),
             "follow_zoom": self.follow_zoom,
             "overlay_items": (None if self.overlay_items is None else list(self.overlay_items)),
             "overlay_items_ground": (None if self.overlay_items_ground is None
@@ -247,6 +259,14 @@ class UiPrefs:
             return p
         flags = raw.get("_flags")
         if isinstance(flags, dict):
+            layer = flags.get("replay_layer")
+            if layer == "both":  # Migrate the retired overlay to heatmap analysis.
+                layer = "heatmap"
+            if isinstance(layer, str) and layer in REPLAY_LAYERS:
+                p.replay_layer = layer
+            opacity = flags.get("replay_heatmap_opacity")
+            if type(opacity) is int and 1 <= opacity <= 100:
+                p.replay_heatmap_opacity = opacity
             for key in HEATMAP_SWITCHES:
                 setattr(p, key, _bool(flags.get(key), getattr(p, key)))
             for key, (_, maximum) in HEATMAP_CONTROLS.items():
@@ -276,13 +296,16 @@ class UiPrefs:
             p.nearby_death_popup = _bool(flags.get("nearby_death_popup"), p.nearby_death_popup)
             p.chat_translation = _bool(flags.get("chat_translation"), p.chat_translation)
             p.online_rating = _bool(flags.get("online_rating"), p.online_rating)
+            p.tier_arcade = _bool(flags.get("tier_arcade"), p.tier_arcade)
             p.show_ticket_eta = _bool(flags.get("show_ticket_eta"), p.show_ticket_eta)
             p.guard_circle = _bool(flags.get("guard_circle"), p.guard_circle)
-            p.ccrp_turn_hint = _bool(flags.get("ccrp_turn_hint"), p.ccrp_turn_hint)
             p.teammate_trails = _bool(flags.get("teammate_trails"), p.teammate_trails)
+            p.zone_candidates = _bool(flags.get("zone_candidates"), p.zone_candidates)
+            p.fire = FirePrefs.load(flags.get("fire"))
             p.teammate_deaths = _bool(flags.get("teammate_deaths"), p.teammate_deaths)
             p.teammate_heading = _bool(flags.get("teammate_heading"), p.teammate_heading)
             p.fixed_crop = _bool(flags.get("fixed_crop"), p.fixed_crop)
+            p.follow_player = _bool(flags.get("follow_player"), p.follow_player)
             p.follow_zoom = _number_in_range(flags.get("follow_zoom"), FOLLOW_ZOOM_RANGE, p.follow_zoom)
             gr = flags.get("guard_radius")
             if isinstance(gr, (int, float)) and not isinstance(gr, bool):

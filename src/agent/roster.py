@@ -30,7 +30,7 @@ from typing import Any, Iterable
 
 from ..i18n import tr
 from .hudmsg import EN_KILL_VERBS, HudEvent, clean_text
-from .squad_tier import CONSCRIPT, LEADER, UNKNOWN, SquadTier, classify_roster, format_br
+from .squad_tier import CONSCRIPT, LEADER, UNKNOWN, MODES, SquadTier, classify_roster, format_br, mode_profile
 from .vehicle_nations import vehicle_nation
 
 # 动词分类: 击杀类 / 伤害类(不算击杀, 但同样是"两端异营"的边)
@@ -327,6 +327,10 @@ class Roster:
         self._seq = 0                                   # 事件到达序, 用于时间序比较
         self._kill_seen: set[tuple[str, str, float]] = set()   # 同一次击杀的多条文案去重
         self._self_vehicle: str | None = None
+        self.hud_lang = ""
+        self.ground_battle = False
+        self.arcade = False
+        self.mode_override = ""
         # 可选系别辅助识别: 开关默认关; 同系 lethals 触发的整局锁独立于开关。
         self._nation_assist = bool(nation_assist)
         self._nation_locked = False
@@ -380,6 +384,8 @@ class Roster:
         s = self._seq + 1
         t = float(ev.time or 0.0)
         if ev.is_pair:
+            if ev.verb:
+                self.hud_lang = "en" if ev.verb.isascii() else "zh"
             changed = self._record_pair(ev, t, s)
         elif ev.subject:
             changed = self._record_single(ev, t, s)
@@ -805,6 +811,16 @@ class Roster:
     def _fmt_t(self, t: float) -> str:
         return f"{int(t // 60):02d}:{int(t % 60):02d}" if t else "-"
 
+    @property
+    def br_mode(self) -> str:
+        if self.mode_override:
+            return self.mode_override
+        # 陆战中途换飞机不能把整局切到空战。没有地图信号时用已出现的地面载具补判。
+        ground = self.ground_battle or any(
+            mode_profile(v, self.hud_lang)[3] is not None and mode_profile(v, self.hud_lang)[0] is None
+            for entry in self._entries.values() for v in entry.used_at)
+        return ("ground" if ground else "air") + ("_ab" if self.arcade else "_rb")
+
     def squad_tiers(self) -> tuple[dict[str, SquadTier], float | None]:
         """本局每个玩家的班长 / 壮丁（只按载具 BR，见 squad_tier.py），以及本局最高 BR。"""
         return classify_roster(self)
@@ -849,6 +865,7 @@ class Roster:
     def to_text(self) -> str:
         parts: list[str] = []
         tiers, top = self.squad_tiers()
+        top_high = max((tier.br[1] for tier in tiers.values() if tier.br is not None), default=top)
         displayed = set(self.display_names())
         own = displayed.intersection(self.roster("me"))
         for side, title in TEAM_LABELS.items():
@@ -871,8 +888,14 @@ class Roster:
                 parts += [self._line_for(d, tier=tiers.get(d)) for d in sorted(rows, key=str.lower)]
         if tiers:
             counts, _top = self.squad_counts()
-            top_text = f"{top:.1f}" if top is not None else "?"
-            parts.append(f"== {tr('班长 / 壮丁（只按载具 BR，本局最高 BR {0}）', top_text)} ==")
+            if top is None:
+                top_text = "?"
+            elif top_high is not None and top_high > top:
+                top_text = f"{top:.1f}–{top_high:.1f}"     # 遇歧义显示已识别最高 BR 的下界–上界
+            else:
+                top_text = f"{top:.1f}"
+            parts.append("")
+            parts.append(tr('班长 / 壮丁（按{0}估算，本局已识别最高 BR {1}）', tr(MODES[self.br_mode]), top_text))
             for side, title in (("friend", "我方"), ("enemy", "敌方"), ("unknown", "未定阵营")):
                 count = counts[side]
                 if any(count.values()):

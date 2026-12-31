@@ -81,7 +81,7 @@ def check_pure() -> None:
     challenge, pause = pr.classify_response("X", httpx.Response(200, headers={"content-type": "text/html"}, text="<html>"))
     assert challenge is None and pause == pr.BLOCK_PAUSE
     broken, _ = pr.classify_response("X", httpx.Response(200, json={"oops": 1}))
-    assert broken.state == "error" and broken.badge == ""
+    assert broken.state == "error" and broken.badge == "!"
     tip = pr.rating_tooltip(ok)
     assert "A" in tip and "61.5%" in tip and "2026-11-20" in tip, tip
     print("评级换算与响应分类: OK")
@@ -176,7 +176,11 @@ def check_main_window(app) -> None:
     assert not fake.calls, fake.calls                                # 未开启时不联网
     win.roster_panel.rating_chk.click()
     assert win.ui_prefs.online_rating
-    assert wait_until(app, lambda: win._ratings.progress() == (4, 4)), win._ratings.progress()
+    assert not fake.calls and not win._rating_request_names()  # 离线不查询
+    win._online = win._ticket_battle_active = True
+    win._tick_roster()
+    assert wait_until(app, lambda: win._ratings.progress() == (4, 4) and
+                      "4/4" in win.roster_panel.rating_status.text()), win._ratings.progress()
     win._tick_roster()
     texts = [win.roster_panel.tree.topLevelItem(i).child(j).text(0)
              for i in range(win.roster_panel.tree.topLevelItemCount())

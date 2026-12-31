@@ -63,17 +63,17 @@ def check_roster() -> None:
     assert top == 13.3
     assert labels["Alpha"] == "班长" and labels["Bravo"] == "班长"
     assert labels["Me"] == "壮丁" and labels["Charlie"] == "壮丁" and labels["Delta"] == "壮丁"
-    assert labels["Echo"] in ("未知", "壮丁", "班长")
+    assert labels["Echo"] == "壮丁"
     counts, _top = roster.squad_counts()
     print("双方人数", counts)
-    assert counts["friend"]["班长"] == 1 and counts["friend"]["壮丁"] == 1          # Alpha / Me
+    assert counts["friend"]["班长"] == 1 and counts["friend"]["壮丁"] == 2          # Alpha / Me, Echo
     assert counts["enemy"]["班长"] == 1 and counts["enemy"]["壮丁"] == 2            # Bravo / Charlie, Delta
     text = roster.to_text()
-    assert "班长 / 壮丁（只按载具 BR，本局最高 BR 13.3）" in text, text
-    assert "我方：班长 1 · 壮丁 1" in text and "敌方：班长 1 · 壮丁 2" in text, text
+    assert "本局已识别最高 BR 13.3）" in text, text
+    assert "我方：班长 1 · 壮丁 2" in text and "敌方：班长 1 · 壮丁 2" in text, text
     assert "壮丁 · BR 12.7" in text, text                                          # Me 的 ZTZ99A
     empty = Roster("Me")
-    assert empty.squad_tiers()[1] is None and "本局最高 BR ?" in empty.to_text()
+    assert empty.squad_tiers()[1] is None and "本局已识别最高 BR ?" in empty.to_text()
     print("名单导出: OK")
 
 
