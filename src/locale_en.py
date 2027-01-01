@@ -331,6 +331,8 @@ MESSAGES = {
     "{0} 人": "Players: {0}",
     "战场 {0:.1f}×{1:.1f} km，网格 {2:.0f} m": "Battlefield {0:.1f} × {1:.1f} km · Grid {2:.0f} m",
     "暂无实时地图数据：显示缓存的占领区 / 出生点": "Live map data unavailable · Showing cached cap zones and spawns",
+    "8111 未返回实时出生点和玩家位置\n若已出击仍看不到位置，请重启战雷客户端":
+        "No live spawn or player positions from port 8111.\nIf you’ve spawned and still see no positions, restart War Thunder.",
     "对象: {0}": "Objects: {0}",
     "我被击落": "You were knocked out",
     "已导出 {0}": "Exported {0}",

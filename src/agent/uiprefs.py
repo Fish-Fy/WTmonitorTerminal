@@ -98,7 +98,7 @@ class UiPrefs:
     fire: FirePrefs = field(default_factory=FirePrefs)
     teammate_deaths: bool = False
     teammate_heading: bool = False
-    fixed_crop: bool = False
+    fixed_crop: bool = True
     follow_player: bool = False        # 跟随玩家偏好，手动查看地图仅在当前对局暂停
     follow_zoom: float = DEFAULT_FOLLOW_ZOOM
     # 叠加显示开关(姿态仪/仪表…): None = 没动过(用 config.yaml→attitude.show), 存的是"开着的项"
@@ -304,8 +304,9 @@ class UiPrefs:
             p.fire = FirePrefs.load(flags.get("fire"))
             p.teammate_deaths = _bool(flags.get("teammate_deaths"), p.teammate_deaths)
             p.teammate_heading = _bool(flags.get("teammate_heading"), p.teammate_heading)
-            p.fixed_crop = _bool(flags.get("fixed_crop"), p.fixed_crop)
             p.follow_player = _bool(flags.get("follow_player"), p.follow_player)
+            # 旧配置只保存了跟随时，保留该选择，避免默认裁切抢占视角。
+            p.fixed_crop = _bool(flags.get("fixed_crop"), p.fixed_crop and not p.follow_player)
             p.follow_zoom = _number_in_range(flags.get("follow_zoom"), FOLLOW_ZOOM_RANGE, p.follow_zoom)
             gr = flags.get("guard_radius")
             if isinstance(gr, (int, float)) and not isinstance(gr, bool):

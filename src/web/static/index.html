@@ -31,6 +31,11 @@
           <button id="zoom-in" aria-label="{{zoomIn}}">＋</button>
           <button id="reset">{{reset}}</button>
           <button id="focus">{{focus}}</button>
+          <div id="fit" role="group" aria-label="{{fit}}">
+            <span>{{fit}}</span>
+            <button id="cover" aria-pressed="true">{{cover}}</button>
+            <button id="contain" aria-pressed="false">{{contain}}</button>
+          </div>
           <div id="quality" role="group" aria-label="{{quality}}">
             <span>{{quality}}</span>
             <button id="hd" aria-pressed="true">{{hd}}</button>
@@ -47,7 +52,9 @@
         <img id="map" alt="{{mapAlt}}" draggable="false" hidden>
         <div id="empty" class="empty"><span class="crosshair">＋</span><strong>{{waitingMap}}</strong><p>{{waitingHint}}</p></div>
         <span class="live-mark"><i></i> <span id="frame-status">{{waitingFrame}}</span></span>
+        <div id="map-hint" role="status" hidden></div>
         <output id="zoom-level" aria-live="off" hidden></output>
+        <span id="focus-hint" role="status" hidden>{{focusHint}}</span>
         <button id="resume-follow" hidden>{{resume}}</button>
       </div>
       <p id="threat" class="threat" role="alert" hidden></p>

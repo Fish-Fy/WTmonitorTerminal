@@ -43,7 +43,7 @@ class LiveBus:
             "at": 0.0,
             "frame_rev": 0, "frame_width": 0, "frame_height": 0,
             "mirror_rev": 0, "overview_rev": 0, "player": None, "battle_rev": 0,
-            "stale": True, "message": "等待游戏地图", "planning": False,
+            "stale": True, "message": "等待游戏地图", "planning": False, "map_hint": "",
             "banner_at": 0.0,
         }
 
@@ -90,7 +90,7 @@ class LiveBus:
     def _clear_images(self) -> None:
         self._overviews.clear()
         self._frame = None
-        self._snap.update(mirror_rev=0, overview_rev=0, player=None, stale=True,
+        self._snap.update(mirror_rev=0, overview_rev=0, player=None, stale=True, map_hint="",
                           frame_width=0, frame_height=0)
 
     def release_idle_frames(self) -> None:
@@ -134,7 +134,7 @@ class LiveBus:
                       message: str, planning: bool, width: int, height: int,
                       has_map: bool, roster: dict, roster_options: dict | None = None,
                       scene_label: str | None = None, overview: bytes | None = None,
-                      player: tuple[float, float] | None = None) -> None:
+                      player: tuple[float, float] | None = None, map_hint: str = "") -> None:
         """直接镜像 Qt 绘制结果，标点、轨迹、缓存提示与桌面一致。"""
         with self._lock:
             revision = self._snap["frame_rev"] + 1
@@ -152,7 +152,7 @@ class LiveBus:
                     del self._overviews[next(iter(self._overviews))]
             self._snap["player"] = player if overview else None
             self._snap.update(scene=scene, scene_label=scene_label, online=bool(online), stale=bool(stale),
-                              message=message, planning=bool(planning), has_map=bool(has_map),
+                              message=message, planning=bool(planning), has_map=bool(has_map), map_hint=map_hint,
                               frame_width=width, frame_height=height, roster=copy.deepcopy(roster),
                               at=self._clock(), frame_rev=revision)
             if roster_options is not None:

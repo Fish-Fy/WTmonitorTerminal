@@ -676,6 +676,15 @@ class MapView(QGraphicsView):
             "padding:4px 10px;border-radius:6px;font-size:12px;}")
         self._banner.setVisible(False)
         self._banner_text: str = ""        # 横幅内容(不看控件可见性, 便于测试与逻辑判断)
+        # 位于 viewport 外，手机端单独排版，避免镜像铺满时文字被裁掉或重复绘制。
+        self._map_data_hint = QLabel(self)
+        self._map_data_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._map_data_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._map_data_hint.setWordWrap(True)
+        self._map_data_hint.setStyleSheet(
+            "QLabel{background:rgba(20,23,28,235);color:#ffd478;border:1px solid #b98430;"
+            "padding:6px 10px;border-radius:6px;font-size:13px;}")
+        self._map_data_hint.hide()
 
         self._ticket_eta = QLabel(self.viewport())
         self._ticket_eta.setObjectName("ticketEta")
@@ -721,7 +730,23 @@ class MapView(QGraphicsView):
         else:
             b.setVisible(False)
 
+    def set_map_data_hint(self, text: str) -> None:
+        hint = self._map_data_hint
+        if hint.text() == text:
+            return
+        hint.setText(text)
+        hint.setVisible(bool(text))
+        self._place_banner()
+
     def _place_banner(self) -> None:
+        hint = getattr(self, "_map_data_hint", None)
+        if hint is not None and not hint.isHidden():
+            vp = self.viewport().geometry()
+            width = min(max(1, vp.width() - 16), 380)
+            height = hint.heightForWidth(width)
+            hint.setGeometry(vp.x() + (vp.width() - width) // 2,
+                             vp.y() + max(8, vp.height() - height - 48), width, height)
+            hint.raise_()
         b = getattr(self, "_banner", None)
         if b is None or not b.isVisible():
             return
@@ -1504,6 +1529,7 @@ class MapView(QGraphicsView):
         return list(self._last_objs)
 
     def show_waiting_for_map(self, message: str) -> None:
+        self.set_map_data_hint("")
         self.clear_map_grid()
         self.clear_objects()
         if self._base is not None:

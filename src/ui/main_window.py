@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 
 from ..config import Config, save_game_nickname
 from ..i18n import language, map_name, normalize_language, set_language, tr
-from ..agent.poller import Poller
+from ..agent.poller import MAP_REQUEST_GAP_SEC, Poller
 from ..agent.chat_translation import ChatTranslator
 from ..agent.player_rating import PlayerRatingService
 from ..agent import mapimg
@@ -72,6 +72,8 @@ log = logging.getLogger(__name__)
 # 没有实时地图对象(游戏在部署/阵亡界面时 `/map_obj.json` 返回 0 字节)时,
 # 上一帧最多再"淡显"保留这么多秒, 超过就只留缓存的占领区/出生点 —— 过期敌人图标不能当情报用。
 STALE_HOLD_SEC = 60.0
+MAP_HINT_SEC = 15.0
+MAP_HINT_NO_VEHICLE_SEC = 60.0
 BILIBILI_PROFILE_URL = "https://space.bilibili.com/513525002"
 QQ_GROUP = "572188239"
 # 手动"刷新重连"时等旧轮询线程退出的上限(秒): 请求自带超时, 通常 <1 秒就停了。
@@ -231,6 +233,10 @@ class MainWindow(FramelessWindow):
         # 对局边界(载具识别池"每一局清一次"的触发器, 见 src/agent/battle.py)
         self.battle = BattleWatcher()
         self._clock = time.monotonic            # 本地时钟(测试可替换)
+        self._map_hint_after = float("-inf")
+        self._last_no_vehicle_at = float("-inf")
+        self._had_live_objects = False
+        self.map_data_hint = ""
         self._tickets = TicketEstimate(freshness=LIVE_FRAME_SEC)
         self._ticket_battle_active = False
         self._ticket_mission_finished = False
@@ -1188,6 +1194,7 @@ class MainWindow(FramelessWindow):
             self._reset_game_task()
         self._ticket_battle_active = in_battle
         if not in_battle:
+            self._reset_map_hint()
             self.map_view.set_ticket_eta(None)
 
     def _on_box_toggled(self, key: str, collapsed: bool) -> None:
@@ -1449,6 +1456,7 @@ class MainWindow(FramelessWindow):
 
     # ---------------- Poller slots ----------------
     def _on_map(self, img, scene):
+        self._reset_map_hint()
         scene = mapimg.resolve_scene(self.data_root, scene)
         self._game_image = (img, scene)
         self._game_image_info = self._map_info
@@ -1677,6 +1685,32 @@ class MainWindow(FramelessWindow):
         if (not self._map_locked and now - self._last_live_at > LIVE_FRAME_SEC
                 and (self._scene is not None or self.ui_prefs.desktop_map_mode in ("follow", "adaptive"))):
             self._render_game_objects([])
+        self._update_map_hint(now)
+
+    def _reset_map_hint(self) -> None:
+        self._map_hint_after = self._clock()
+        self.map_data_hint = ""
+        self.map_view.set_map_data_hint("")
+
+    def _update_map_hint(self, now: float) -> None:
+        # 仅看 8111 的原始请求结果。缓存图标、跨图投影和离线预览均不能证明接口正常或异常。
+        snap = self.poller.map_objects_snapshot
+        hint = ""
+        if (self._online and self._ticket_battle_active and not self.battle.hud_closed
+                and self._game_image is not None
+                and snap.missing_since is not None and now - snap.at <= MAP_REQUEST_GAP_SEC):
+            elapsed = snap.at - max(self._map_hint_after, snap.missing_since)
+            vehicle = ((self._st_sample is not None and now - self._st_rx <= LIVE_FRAME_SEC)
+                       or (self._att_raw is not None and now - self._att_rx <= LIVE_FRAME_SEC
+                           and self._att_raw.vehicle and not self._att_raw.vehicle.startswith("dummy_")))
+            # 部署和阵亡等待也会返回空响应。缺少载具遥测时只为整局从未收到对象的情况兜底。
+            if not vehicle:
+                self._last_no_vehicle_at = now
+            if ((elapsed >= MAP_HINT_SEC and snap.at - self._last_no_vehicle_at >= MAP_HINT_SEC)
+                    or (not self._had_live_objects and elapsed >= MAP_HINT_NO_VEHICLE_SEC)):
+                hint = tr("8111 未返回实时出生点和玩家位置\n若已出击仍看不到位置，请重启战雷客户端")
+        self.map_data_hint = hint
+        self.map_view.set_map_data_hint(hint if not self._map_locked and self.map_view._base is not None else "")
 
     def _remember_statics(self, objs, scene=None) -> None:
         """把占领区/出生点/我的位置缓存下来（只有变化时才写盘）。"""
@@ -1697,6 +1731,10 @@ class MainWindow(FramelessWindow):
 
     def _on_map_objects(self, objs, checked=True):
         objs = list(objs or ())
+        if objs:
+            self._had_live_objects = True
+            if self.map_data_hint:
+                self._reset_map_hint()
         if (objs and self._live_maps.current is None and self._game_image is not None
                 and self._game_image_info == self._map_info and self._game_image[1] == self._game_scene):
             public_level = mapimg.read_meta(self.data_root, self._game_scene).get("public_level")
@@ -2128,6 +2166,7 @@ class MainWindow(FramelessWindow):
             self._awaiting_battle_map = True
             self._on_new_battle(self.battle.last_reason)
         if not self._online:
+            self._reset_map_hint()
             self._live_maps.observe([], False, self._clock())
             self._ticket_battle_active = False
             self.map_view.set_ticket_eta(None)
@@ -2383,6 +2422,7 @@ class MainWindow(FramelessWindow):
         self._refresh_ticket_eta()
         self.map_view.refresh_annotation_proximity()
         if on:
+            self.map_view.set_map_data_hint("")
             self.map_view.clear_fire_control_guides()
         self._apply_overlay_items()
         page = "library" if on else "live"
@@ -2412,6 +2452,8 @@ class MainWindow(FramelessWindow):
 
     def _on_new_battle(self, reason: str = "") -> None:
         """统一重置本局状态，并记录清空原因。"""
+        self._had_live_objects = False
+        self._reset_map_hint()
         self._radio_alerts.clear()
         if self.battle.hud_closed:
             self._awaiting_battle_map = True

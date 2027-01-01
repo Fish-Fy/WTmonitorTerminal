@@ -44,6 +44,7 @@ _STATE_RETRY_INTERVAL = 0.15
 _SAME_IMAGE_GRACE_SEC = 3.0
 _SAME_IMAGE_RECHECK_SEC = 5.0
 _MAP_OBJECT_HZ = 8
+MAP_REQUEST_GAP_SEC = 5.0  # 超过一次正常请求超时的间隔，停止沿用此前的缺失时长。
 _SLOW_MAP_CACHE_MS = 200
 # 刷新轮询线程时也共用一个写入者。后台只持有图像和路径，不持有 Qt 窗口或轮询线程。
 _BASE_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wt-map-cache")
@@ -73,6 +74,7 @@ class MapObjectsSnapshot:
     parsed_count: int = 0
     sent_count: int = 0
     base_rejected_size: tuple[int, int] | None = None
+    missing_since: float | None = None
 
 
 def report_poll_error(endpoint: str, error: BaseException) -> None:
@@ -297,6 +299,7 @@ class Poller(QThread):
         recheck_image_at: float | None = None
         have_img = False
         map_ready = False                  # 对象必须归属到已确认的底图，换图下载失败时先等
+        missing_key = None
         map_unready_reason = _MAP_REASON_OFFLINE
         rejected_base: tuple[int, int] | None = None
         mi_raw: dict[str, Any] = {}
@@ -518,6 +521,7 @@ class Poller(QThread):
                 if now >= next_objs:
                     next_objs = now + period_objs
                     if not map_ready:
+                        missing_key = None
                         self._set_map_objects_snapshot(
                             at=now, connected=True, map_ready=False, requested=False,
                             reason=map_unready_reason or _MAP_REASON_BASE_NOT_READY,
@@ -527,6 +531,7 @@ class Poller(QThread):
                     else:
                         raw_count = parsed_count = sent_count = 0
                         outcome = ""
+                        unavailable = False
                         try:
                             raw = await client.fetch_map_objects()
                             if not isinstance(raw, list):
@@ -564,14 +569,26 @@ class Poller(QThread):
                             self._emit_map_objects(objs, checked)
                         except Exception as error:
                             report_poll_error("/map_obj.json", error)
+                            # 已有对象时失败的是跨图几何复核，不是对象请求。
+                            unavailable = raw_count == 0 and isinstance(error, (httpx.HTTPError, TimeoutError))
                             checked_map_raw = None
                             sent_count = 0
                             outcome = _MAP_OUTCOME_ERROR
                             self._emit_map_objects([], False)
+                        # 只统计同一张已就绪底图上连续的空响应或请求失败。
+                        # 切图丢帧、解析失败和长时间暂停不能算作游戏停发对象。
+                        previous = self.map_objects_snapshot
+                        missing_since = None
+                        if map_ready and (outcome == _MAP_OUTCOME_EMPTY or unavailable):
+                            missing_since = now
+                            if (missing_key == map_key and previous.missing_since is not None
+                                    and now - previous.at <= MAP_REQUEST_GAP_SEC):
+                                missing_since = previous.missing_since
+                            missing_key = map_key
                         self._set_map_objects_snapshot(
                             at=now, connected=True, map_ready=map_ready, requested=True,
                             outcome=outcome, raw_count=raw_count,
-                            parsed_count=parsed_count, sent_count=sent_count)
+                            parsed_count=parsed_count, sent_count=sent_count, missing_since=missing_since)
 
                 # /hudmsg 2Hz: 带 lastEvt/lastDmg 游标向服务端要增量
                 if self._stop.is_set():
@@ -659,13 +676,14 @@ class Poller(QThread):
     def _set_map_objects_snapshot(self, *, at: float, connected: bool, map_ready: bool,
                                   requested: bool, reason: str = "", outcome: str = "",
                                   raw_count: int = 0, parsed_count: int = 0, sent_count: int = 0,
-                                  base_rejected_size: tuple[int, int] | None = None) -> None:
+                                  base_rejected_size: tuple[int, int] | None = None,
+                                  missing_since: float | None = None) -> None:
         # 整对象赋值：快照不可变，界面线程读到的一定是完整的一轮结果。
         self.map_objects_snapshot = MapObjectsSnapshot(
             at=at, connected=connected, map_ready=map_ready, requested=requested,
             not_requested_reason=reason, outcome=outcome,
             raw_count=raw_count, parsed_count=parsed_count, sent_count=sent_count,
-            base_rejected_size=base_rejected_size)
+            base_rejected_size=base_rejected_size, missing_since=missing_since)
 
     def _emit_map_objects(self, objects, checked):
         self.map_objects_changed.emit(objects)

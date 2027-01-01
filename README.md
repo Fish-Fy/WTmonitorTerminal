@@ -30,7 +30,7 @@
 
 ## 主要功能
 
-[查看 v1.2.4 新年更新说明](docs/RELEASE-v1.2.4.md)
+[查看 v1.2.5 地图更新说明](docs/RELEASE-v1.2.5.md)
 
 [回放分析](#回放分析) · [战术方案](#离线标点与方案分享) · [手机地图](#手机地图) · [空战导航](#空战导航) · [空地自适应](#空地自适应) · [分房统计](#分房统计)
 
@@ -47,7 +47,7 @@
 
 悬停在连线上可以单独看一场交战。试着只看同一出生侧的开局几分钟，再按权重（BR）和载具筛选，看看主要威胁方向有没有变化。出生侧由路线推断，时间轴截至最后一次交战。
 
-v1.2.4 内置 **4,006 场陆战历史回放**，覆盖 **56 张地图、277 个任务布局、244,838 条交战记录**。框选统计来自匿名回放，第三方热力图提供背景参考。两者都不会显示当前对局的隐藏敌人。
+v1.2.5 内置 **4,006 场陆战历史回放**，覆盖 **56 张地图、277 个任务布局、244,838 条交战记录**。框选统计来自匿名回放，第三方热力图提供背景参考。两者都不会显示当前对局的隐藏敌人。
 
 <details>
 <summary>更新后仍然看见旧数据？</summary>
@@ -60,7 +60,7 @@ v1.2.4 内置 **4,006 场陆战历史回放**，覆盖 **56 张地图、277 个�
 
 | 想看什么 | 在终端里怎么做 |
 | --- | --- |
-| 当前战区 | 地图随对局自动切换，显示单位轨迹、出生点和占领区。开启「跟随玩家」让视野跟着自己移动，或用「固定裁切」按实际网格和距离查看战区。 |
+| 当前战区 | 地图随对局自动切换，显示单位轨迹、出生点和占领区。首次使用默认勾选「固定裁切」，收到网格后按战区范围显示，靠近边缘时平移。切换「跟随玩家」可持续居中。升级保留已保存的选择。 |
 | 队友呼叫的位置 | 坐标呼叫会在对应网格闪烁。空袭呼叫带有方位时，地图边缘会显示角度。 |
 | 陆战出生点亮区 | 同阵营重叠区域会合并显示。拖动地图时，斜纹跟随地图移动。部分边界为估算值。 |
 | 历史活动分布 | 在「地图显示」或「地图库」里开启热力图。底图和热力图可分别调整透明度，还能调节对比度及红、蓝两色的强度。 |
@@ -92,6 +92,8 @@ v1.2.4 内置 **4,006 场陆战历史回放**，覆盖 **56 张地图、277 个�
 | 跟随玩家 | 开车时让地图跟着自己走。单指拖动可暂停，点「恢复跟随」回到自己。 |
 
 <img src="docs/guide/phone.png" width="580" alt="手机浏览器中镜像、全图和跟随玩家三种视角">
+
+镜像默认经典铺满，拖动可查看裁掉的边缘。全图默认完整显示，可在「⋯」里分别调整。隐藏名单后，轻触地图可唤出操作栏，闲置 4 秒后自动收起。
 
 支持横屏、全屏、双指缩放和断线重连。网络不稳时，在「⋯」中把「高清」切到「流畅」。电脑和手机可分别选图，例如电脑随飞机切到空战图，手机固定显示陆战图。
 
@@ -162,7 +164,7 @@ v1.2.4 内置 **4,006 场陆战历史回放**，覆盖 **56 张地图、277 个�
 
 **进入对局后没有实时数据怎么办？**
 
-确认游戏正在运行，浏览器能打开 [本机 8111 接口](http://127.0.0.1:8111/)，再点顶栏「刷新重连」。如果地图已显示但敌我分组不准确，请核对右上角的游戏昵称。终端只读取本地战术接口，不注入游戏、不读取游戏内存、不修改游戏文件。能显示的信息取决于游戏接口提供的数据。
+确认游戏正在运行，浏览器能打开 [本机 8111 接口](http://127.0.0.1:8111/)，再点顶栏「刷新重连」。已出击后若持续只有底图、没有出生点和玩家位置，电脑和手机会提示重启战雷客户端。数据恢复后提示自动消失。如果地图已显示但敌我分组不准确，请核对右上角的游戏昵称。终端只读取本地战术接口，不注入游戏、不读取游戏内存、不修改游戏文件。能显示的信息取决于游戏接口提供的数据。
 
 **如何切换界面语言？**
 
@@ -200,11 +202,11 @@ py -3.12 -m venv .venv
 
 从源码运行或打包公开版时，请从完整便携包复制 `_internal/assets/replays.zip` 到 `assets/replays.zip`，并将 `data/maps` 复制到空白数据目录用于查看底图。
 
-从源码运行时，如需启用历史热力图，从 [v1.2.4 完整便携包](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.4/WTMonitorTerminal-v1.2.4-Windows-x64.zip) 取出 `_internal/heatmaps/heatmaps.zip`，放到源码目录下的 `data/heatmaps.zip`，保留 ZIP 原样。热力图由 WT-Heatmaps 提供，署名和 CC BY-NC-SA 4.0 许可见 [WT-Heatmaps.txt](assets/WT-Heatmaps.txt)。
+从源码运行时，如需启用历史热力图，从 [v1.2.5 完整便携包](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.5/WTMonitorTerminal-v1.2.5-Windows-x64.zip) 取出 `_internal/heatmaps/heatmaps.zip`，放到源码目录下的 `data/heatmaps.zip`，保留 ZIP 原样。热力图由 WT-Heatmaps 提供，署名和 CC BY-NC-SA 4.0 许可见 [WT-Heatmaps.txt](assets/WT-Heatmaps.txt)。
 
 Linux 源码用户可按需安装 X11 的 `python-xlib` 或 Wayland 的 `dbus-next`。后台快捷键需要桌面支持，未获得支持时仅窗口内生效。
 
-如需构建 Windows 可执行文件，先在虚拟环境安装 PyInstaller，再运行 `打包.bat`。维护者的 `tools/build_share.py` 还需要 `release/WTMonitorTerminal-v1.2.3-Windows-x64.zip` 作为公开地图基准，以及上面提到的 v1.2.4 回放统计。
+如需构建 Windows 可执行文件，先在虚拟环境安装 PyInstaller，再运行 `打包.bat`。维护者的 `tools/build_share.py` 还需要 `release/WTMonitorTerminal-v1.2.3-Windows-x64.zip` 作为公开地图基准，以及上面提到的 v1.2.5 回放统计。
 
 ## 源码许可
 
@@ -241,7 +243,7 @@ Already using the portable app? Select **Check for updates**. The updater can re
 
 [Replay screenshots](#回放分析) · [Phone views](#手机地图) · [Flight guidance](#空战导航) · [Adaptive map demo](#空地自适应) · [BR history](#分房统计)
 
-[Read the v1.2.4 release notes](docs/RELEASE-v1.2.4.md)
+[Read the v1.2.5 release notes](docs/RELEASE-v1.2.5.md)
 
 - Adaptive maps in Ground RB, independent phone views, mission previews by BR and local BR history.
 - Optional hotkeys and navigation switch terminal markers only. Optional ratings send identified nicknames to ThunderSkill. All three options are off by default.
@@ -253,7 +255,7 @@ Middle-click a bombing zone or airfield to see horizontal distance and heading g
 
 | View | What you can do |
 | --- | --- |
-| Battle map | See movement trails, spawn points, and capture zones. Choose **Follow player** to keep yourself in view or **Fixed crop** to frame the battlefield using its grid and distance scale. |
+| Battle map | See movement trails, spawn points, and capture zones. **Fixed crop** is on by default for new installations. It frames the battle area once the grid loads and pans near the edges. Choose **Follow player** to stay centered. Updates preserve saved preferences. |
 | Callouts | Grid squares flash when called out. Air raid calls with a bearing show the angle at the edge of the map. |
 | Ground spawn detection zones | Overlapping zones on the same side appear as one area. Hatching moves with the map as you pan. Some boundaries are estimates. |
 | Historical activity | Enable the heatmap in **Map display** or **Map library**. Adjust base map and heatmap opacity separately, then tune contrast and the intensity of each color. |
@@ -285,13 +287,13 @@ Choose either of two attitude indicators under **Flight instruments**. One keeps
 The PC and phone can each use **Follow vehicle**, **Use ground map**, **Use air map**, or **Adaptive map**. For example, keep the ground map on your phone while the desktop switches to the air map when you fly.
 
 1. Connect both devices to the same local network and enable **Phone view** on the desktop. It is off by default.
-2. Open the address shown in the panel in your phone browser. The read-only view shows the map, markers, trails, and roster. It supports panning, pinch-to-zoom, and automatic reconnection. Choose Mirror for the desktop viewport, Full map for an overview, or Follow player to track your vehicle independently.
+2. Open the address shown in the panel in your phone browser. The read-only view shows the map, markers, trails, and roster. It supports panning, pinch-to-zoom, and automatic reconnection. Choose Mirror for the desktop viewport, Full map for an overview, or Follow player to track your vehicle independently. Mirror fills the screen by default. Drag to view cropped edges. Full map fits the whole map by default. The ⋯ menu remembers each setting. Hide the roster and tap the map to show controls for four seconds.
 
 ### Frequently asked questions
 
 **Why is there no live data?**
 
-With War Thunder running, check that the [local interface](http://127.0.0.1:8111/) opens in your browser, enter a battle, and select **Refresh / reconnect**. If the map loads but team identification looks wrong, check your nickname. The terminal only reads game data exposed by the local interface. It does not inject code, read game memory, or modify game files.
+With War Thunder running, check that the [local interface](http://127.0.0.1:8111/) opens in your browser, enter a battle, and select **Refresh / reconnect**. If you have spawned and live positions stay missing, the desktop and phone views suggest restarting War Thunder. The alert clears when data resumes. If the map loads but team identification looks wrong, check your nickname. The terminal only reads game data exposed by the local interface. It does not inject code, read game memory, or modify game files.
 
 **How do I change the language?**
 
@@ -329,7 +331,7 @@ See [config.example.yaml](config.example.yaml) for defaults. Copy it to `config.
 
 For replay analysis and public builds, copy `_internal/assets/replays.zip` from the full portable package to `assets/replays.zip`. Copy `data/maps` to a fresh data directory for map backgrounds.
 
-To enable historical heatmaps when running from source, copy `_internal/heatmaps/heatmaps.zip` from the [v1.2.4 full portable package](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.4/WTMonitorTerminal-v1.2.4-Windows-x64.zip) to `data/heatmaps.zip` in the source directory. Keep the inner ZIP intact. See [WT-Heatmaps.txt](assets/WT-Heatmaps.txt) for attribution and the CC BY-NC-SA 4.0 license.
+To enable historical heatmaps when running from source, copy `_internal/heatmaps/heatmaps.zip` from the [v1.2.5 full portable package](https://github.com/Fish-Fy/WTmonitorTerminal/releases/download/v1.2.5/WTMonitorTerminal-v1.2.5-Windows-x64.zip) to `data/heatmaps.zip` in the source directory. Keep the inner ZIP intact. See [WT-Heatmaps.txt](assets/WT-Heatmaps.txt) for attribution and the CC BY-NC-SA 4.0 license.
 
 On Linux, global hotkeys optionally use python-xlib on X11 or dbus-next and a supported portal on Wayland. Without desktop support, shortcuts work inside the window.
 

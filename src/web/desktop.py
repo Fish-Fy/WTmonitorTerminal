@@ -419,6 +419,7 @@ class PhoneMirror(QObject):
             metadata = dict(
                 scene=scene, player=player, scene_label=map_name(scene) if scene else None,
                 online=online, stale=stale, message=view.banner_text(), planning=planning,
+                map_hint=window.map_data_hint if not planning and view._base is not None else "",
                 width=size.width(), height=size.height(), has_map=view._base is not None,
                 roster=self.roster_summary(), roster_options={
                     "hide_left": window.roster_panel.alive_only(),

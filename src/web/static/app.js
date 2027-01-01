@@ -13,17 +13,28 @@
   let frameSize = {width: 0, height: 0}, lastFit;
   let view = "mirror", followZoom = 2.7, paused = false, player = null, dragStart = null;
   let zoomTimer, tapStart = null, lastTap = null, lite = false;
+  // 镜像沿用旧版铺满，全图首次打开仍能看到整张底图。跟随使用自己的倍率。
+  const fits = {mirror: "cover", whole: "contain"};
+  let focusMap = false, controlsTimer, tapTimer, hintTimer;
+  const topbar = document.querySelector(".topbar"), mapTools = $("map-tools");
   try {
     const saved = JSON.parse(localStorage.getItem("wt.phoneView"));
     lite = saved?.lite === true;
+    focusMap = saved?.focusMap === true;
+    for (const mode of Object.keys(fits)) {
+      if (["cover", "contain"].includes(saved?.fits?.[mode])) fits[mode] = saved.fits[mode];
+    }
     if (["mirror", "whole", "follow"].includes(saved?.view)) view = saved.view;
     if (saved?.zoom >= 1 && saved.zoom <= 6) followZoom = Number(saved.zoom);
   } catch (_) { /* 隐私模式允许仅保留当前页面设置。 */ }
   function saveView() {
-    try { localStorage.setItem("wt.phoneView", JSON.stringify({view, zoom: followZoom, lite})); } catch (_) {}
+    try { localStorage.setItem("wt.phoneView", JSON.stringify({view, zoom: followZoom, lite, fits, focusMap})); } catch (_) {}
   }
   const following = () => view === "follow" && !paused;
   function showView() {
+    document.body.classList.toggle("cover-map", fits[view] === "cover");
+    $("fit").hidden = view === "follow";
+    for (const id of ["cover", "contain"]) $(id).setAttribute("aria-pressed", String(id === fits[view]));
     $("hd").setAttribute("aria-pressed", String(!lite));
     $("lite").setAttribute("aria-pressed", String(lite));
     for (const id of ["mirror", "whole", "follow"]) {
@@ -64,7 +75,8 @@
     const width = stage.clientWidth, height = stage.clientHeight;
     const sourceWidth = frameSize.width || snapshot.frame_width || width || 1;
     const sourceHeight = frameSize.height || snapshot.frame_height || height || 1;
-    const ratio = Math.min(width / sourceWidth, height / sourceHeight);
+    const fit = fits[view] === "cover" ? Math.max : Math.min;
+    const ratio = fit(width / sourceWidth, height / sourceHeight);
     return {width: sourceWidth * ratio, height: sourceHeight * ratio};
   }
   function stagePoint(event) {
@@ -77,7 +89,7 @@
     const fitted = fittedImageSize();
     if (!fitted.width || !fitted.height) return;
     // 旋转、切换全屏或收起名单时保持当前观察点的地图坐标。
-    if (lastFit && scale > 1) {
+    if (lastFit) {
       pan.x *= fitted.width / lastFit.width;
       pan.y *= fitted.height / lastFit.height;
     }
@@ -129,12 +141,14 @@
             distance: Math.hypot(values[0].x - values[1].x, values[0].y - values[1].y)};
   }
   function clearGesture() {
+    clearTimeout(tapTimer);
     pointers.clear();
     dragStart = tapStart = lastTap = null;
   }
   const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
   stage.addEventListener("pointerdown", event => {
     if (event.target.closest("button") || event.button !== 0) return;
+    clearTimeout(tapTimer);
     stage.setPointerCapture(event.pointerId);
     const point = stagePoint(event);
     pointers.set(event.pointerId, point);
@@ -169,7 +183,13 @@
           const current = following() ? followZoom : scale;
           zoom((current > 1.05 ? 1 : 2.7) / current, tapStart.point);
           lastTap = null;
-        } else lastTap = {point: tapStart.point, time: event.timeStamp};
+        } else {
+          lastTap = {point: tapStart.point, time: event.timeStamp};
+          if (focusMap) tapTimer = setTimeout(() => {
+            lastTap = null;
+            setControls(topbar.hidden);
+          }, 340);
+        }
       } else lastTap = null;
       tapStart = null;
       if (following()) saveView();
@@ -186,7 +206,16 @@
     if (view === "follow") followZoom = 2.7;
     chooseView(view);
   };
-  const mapTools = $("map-tools");
+  for (const id of ["cover", "contain"]) $(id).onclick = () => {
+    if (view === "follow") return;
+    fits[view] = id;
+    mapTools.open = false;
+    clearGesture();
+    $("zoom-level").hidden = true;
+    showView();
+    reset();
+    saveView();
+  };
   for (const id of ["hd", "lite"]) $(id).onclick = () => {
     mapTools.open = false;
     if (lite === (id === "lite")) return;
@@ -196,13 +225,44 @@
     connect();
   };
   document.addEventListener("click", event => { if (!mapTools.contains(event.target)) mapTools.open = false; });
-  document.addEventListener("keydown", event => { if (event.key === "Escape") mapTools.open = false; });
-  $("focus").onclick = () => {
-    document.body.classList.toggle("focus-map");
-    $("focus").textContent = label(document.body.classList.contains("focus-map") ? "leaveFocus" : "focus");
+  function setControls(visible) {
+    clearTimeout(controlsTimer);
+    $("focus-hint").hidden = true;
+    topbar.hidden = focusMap && !visible;
+    if (focusMap && visible && !mapTools.open) {
+      controlsTimer = setTimeout(() => {
+        if (!topbar.querySelector(":focus-visible")) setControls(false);
+      }, 4000);
+    }
+  }
+  topbar.addEventListener("click", () => { if (!topbar.hidden) setControls(true); });
+  mapTools.addEventListener("toggle", () => { if (!topbar.hidden) setControls(true); });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Tab" && focusMap) setControls(true);
+    if (event.key === "Escape") {
+      if (mapTools.open) mapTools.open = false;
+      else if (focusMap) toggleFocus();
+    }
+  });
+  function applyFocus() {
+    document.body.classList.toggle("focus-map", focusMap);
+    $("focus").textContent = label(focusMap ? "leaveFocus" : "focus");
     mapTools.open = false;
-    transform();
-  };
+    setControls(false);
+    clearTimeout(hintTimer);
+    if (focusMap) {
+      $("focus-hint").hidden = false;
+      hintTimer = setTimeout(() => { $("focus-hint").hidden = true; }, 2800);
+    }
+  }
+  function toggleFocus() {
+    focusMap = !focusMap;
+    applyFocus();
+    layout();
+    saveView();
+  }
+  $("focus").onclick = toggleFocus;
+  applyFocus();
   const fullscreenButton = $("fullscreen");
   const standalone = window.matchMedia("(display-mode: standalone)").matches || Boolean(navigator.standalone);
   let standaloneLandscape = standalone, fullscreenActive = false, fullscreenBusy = false, orientationEpoch = 0, toastTimer;
@@ -221,7 +281,7 @@
     document.body.classList.toggle("landscape", rotated || !portrait);
     const width = rotated ? window.innerHeight : window.innerWidth;
     const height = rotated ? window.innerWidth : window.innerHeight;
-    document.body.classList.toggle("wide", width >= 520 && width >= height * 1.55);
+    document.body.classList.toggle("wide", !focusMap && width >= 520 && width >= height * 1.55);
     clearGesture();
     requestAnimationFrame(transform);
   }
@@ -427,6 +487,10 @@
       snapshot.planning ? "planning" : following() && !player ? "waitingPlayer" :
       !lastFrame ? "waitingFrame" : snapshot.stale ? "cached" : "live";
     $("frame-status").textContent = label(key);
+    const hint = $("map-hint");
+    const text = connected && !delayed && snapshot.map_hint || "";
+    if (hint.textContent !== text) hint.textContent = text;
+    hint.hidden = !text;
   }
   function cancelFrame() {
     generation += 1;
@@ -535,6 +599,8 @@
       loadFrame(snapshot);
     } else if (message.kind === "reset") {
       clearImage();
+      snapshot.map_hint = "";
+      updateFrameStatus();
       snapshot.roster = {};
       snapshot.banner = "";
       expandedPlayers.clear();
